@@ -111,8 +111,8 @@ def report(r: dict, n: int) -> str:
                  + f" | {share(s['stayed10'])} | {pct(s['low60_median'], 1)} / {pct(s['low60_p10'], 1)} |")
     L += ["", "**Επεισόδια** (πρώτη παρόμοια μέρα · συνεδριάσεις ως το άνοιγμα του φίλτρου · έμεινε πάνω 10 συν.):", ""]
     for x in r["episode_list"][-25:]:
-        w = "δεν άνοιξε ακόμα" if x["wait"] is None else f"{x['wait']} συν."
-        st = "" if x["stayed10"] is None else (" · έμεινε πάνω" if x["stayed10"] else " · ξαναέπεσε κάτω")
+        w = "δεν άνοιξε ακόμα (σημερινό επεισόδιο)" if x["wait"] is None or pd.isna(x["wait"]) else f"{int(x['wait'])} συν."
+        st = "" if x["stayed10"] is None or pd.isna(x["stayed10"]) else (" · έμεινε πάνω" if x["stayed10"] else " · ξαναέπεσε κάτω")
         L.append(f"- {pd.Timestamp(x['date']):%d/%m/%Y} ({pct(x['gap'], 1)}): {w}{st}")
     return "\n".join(L) + "\n"
 
