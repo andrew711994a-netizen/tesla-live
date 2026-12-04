@@ -65,7 +65,8 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
     day_fill: μόνο για έρευνα· (μετοχή, μέρα) → (tp_shift, stop_shift) εκείνης της μέρας, αντί για σταθερά.
     sig_mod / allow / risk_scale: μόνο για έρευνα· αλλαγή των σημάτων ανά μετοχή, επιπλέον φίλτρο νέων αγορών
     (μέρα του σήματος → True/False) και πολλαπλασιαστής του ρίσκου ανά συναλλαγή (μέρα αγοράς → αριθμός).
-    Μια στήλη risk_mult στα σήματα (μέσω sig_mod) πολλαπλασιάζει το ρίσκο ενός μόνο σήματος."""
+    Μια στήλη risk_mult στα σήματα (μέσω sig_mod) πολλαπλασιάζει το ρίσκο ενός μόνο σήματος· μια στήλη trail
+    ανεβάζει το stop μιας ανοιχτής θέσης σε εκείνο το επίπεδο (ποτέ δεν το κατεβάζει)."""
     sigs = {s: signals(df, p) for s, df in data.items()}
     if sig_mod is not None:
         sigs = {s: sig_mod(s, sg) for s, sg in sigs.items()}
@@ -176,6 +177,10 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
             pos["fin"] += fin
             if d not in sigs[s].index:
                 continue
+            if "trail" in sigs[s].columns:   # μόνο για έρευνα: stop που ανεβαίνει (trailing), από το επόμενο πρωί
+                tv = float(sigs[s].at[d, "trail"]) * (1 - broker_adj)
+                if tv == tv and tv > pos["stop_lvl"]:
+                    pos["stop_lvl"], pos["stop"] = tv, tv * (1 + stop_shift)
             if pos["entry_date"] != d:
                 pos["bars"] += 1
             if pos["bars"] >= p.max_bars:
