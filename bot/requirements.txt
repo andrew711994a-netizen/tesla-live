@@ -3,3 +3,4 @@ numpy>=1.26
 yfinance>=1.7
 requests>=2.31
 tzdata
+anthropic>=2.0

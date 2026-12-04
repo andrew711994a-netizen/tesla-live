@@ -805,6 +805,12 @@ def run() -> int:
             say(update_virtual(frames, p, rk, state, sigs, market_is_ok, today, earn))
         except Exception as e:
             say(f"⚠️ Εικονικό ημερολόγιο: {type(e).__name__}: {e}")
+        if env == "demo":
+            try:   # «AI γνώμη»: μόνο καταγραφή, μετά τις συναλλαγές· δεν επηρεάζει καμία αγορά
+                from .ai_opinion import shadow_log
+                say(shadow_log(JOURNAL, frames, sigs, CONFIG["market_symbol"], market_is_ok, today, p))
+            except Exception as e:
+                say(f"⚠️ AI γνώμη: {type(e).__name__}")
     title = (f"Bot {env}{' (δοκιμή)' if dry else ''}: " + (f"{len(actions)} κινήσεις" if actions else "καμία κίνηση")
              + (" ⚠️" if warnings else ""))
     notify(title, "\n".join(warnings + actions) or "Δεν υπήρξαν σήματα σήμερα.")

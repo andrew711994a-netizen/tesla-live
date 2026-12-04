@@ -58,6 +58,7 @@ jobs:
           CAPITAL_IDENTIFIER: ${{ secrets.CAPITAL_IDENTIFIER }}
           CAPITAL_PASSWORD: ${{ secrets.CAPITAL_PASSWORD }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}   # «AI γνώμη»: μόνο καταγραφή, δεν επηρεάζει αγορές
           CAPITAL_ENV: ${{ vars.CAPITAL_ENV || 'demo' }}
           BOT_ENABLED: ${{ vars.BOT_ENABLED || 'true' }}
           # Χειροκίνητη εκτέλεση (όχι «Όπως το πρόγραμμα»): αγνοεί ώρα/αργία/μία φορά τη μέρα και ελέγχει τα σύμβολα
