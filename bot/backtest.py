@@ -64,7 +64,8 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
     broker_adj: μόνο για έρευνα· stop και στόχος καταχωρούνται στην Capital.com τόσο % πιο χαμηλά.
     day_fill: μόνο για έρευνα· (μετοχή, μέρα) → (tp_shift, stop_shift) εκείνης της μέρας, αντί για σταθερά.
     sig_mod / allow / risk_scale: μόνο για έρευνα· αλλαγή των σημάτων ανά μετοχή, επιπλέον φίλτρο νέων αγορών
-    (μέρα του σήματος → True/False) και πολλαπλασιαστής του ρίσκου ανά συναλλαγή (μέρα αγοράς → αριθμός)."""
+    (μέρα του σήματος → True/False) και πολλαπλασιαστής του ρίσκου ανά συναλλαγή (μέρα αγοράς → αριθμός).
+    Μια στήλη risk_mult στα σήματα (μέσω sig_mod) πολλαπλασιάζει το ρίσκο ενός μόνο σήματος."""
     sigs = {s: signals(df, p) for s, df in data.items()}
     if sig_mod is not None:
         sigs = {s: sig_mod(s, sg) for s, sg in sigs.items()}
@@ -135,7 +136,7 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
                 check_intraday(s, row, d)
 
         # 2) Νέες θέσεις στο άνοιγμα (από σήματα της χθεσινής μέρας)
-        for s, stop, tp, dist in pending:
+        for s, stop, tp, dist, smult in pending:
             if s in positions or len(positions) >= risk.max_positions or d not in data[s].index:
                 continue
             row = data[s].loc[d]
@@ -146,7 +147,7 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
             if block and (n := to_event(s, pos_of[d])) is not None and n <= block:
                 continue
             eq = equity
-            mult = 1.0 if risk_scale is None else float(risk_scale.get(d, 1.0))
+            mult = (1.0 if risk_scale is None else float(risk_scale.get(d, 1.0))) * smult
             qty = eq * risk.risk_per_trade * mult / dist
             notional_used = sum(ps["qty"] * last_close.get(x, ps["entry"]) for x, ps in positions.items())
             qty = min(qty, max(0.0, risk.max_notional * eq - notional_used) / o)
@@ -201,9 +202,10 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
                 if s in positions or d not in sg.index or not bool(sg.at[d, "long_sig"]):
                     continue
                 cands.append((sg.at[d, "mom63"] if not math.isnan(sg.at[d, "mom63"]) else -9, s,
-                              sg.at[d, "stop"], sg.at[d, "tp"], p.sl_atr * sg.at[d, "atr"]))
+                              sg.at[d, "stop"], sg.at[d, "tp"], p.sl_atr * sg.at[d, "atr"],
+                              float(sg.at[d, "risk_mult"]) if "risk_mult" in sg.columns else 1.0))
             cands.sort(reverse=True)
-            pending = [(s, stop, tp, dist) for _, s, stop, tp, dist in cands]
+            pending = [(s, stop, tp, dist, m) for _, s, stop, tp, dist, m in cands]
         prev_d = d
 
     # Κλείσιμο ό,τι μένει ανοιχτό στην τελευταία τιμή
