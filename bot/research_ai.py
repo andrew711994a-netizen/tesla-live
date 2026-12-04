@@ -21,7 +21,7 @@
 Αν περάσει, επόμενο βήμα είναι δοκιμή χαρτοφυλακίου και καταγραφή 30–50 ζωντανών σημάτων πριν οτιδήποτε αλλάξει
 στο bot· και τότε μόνο με έγκριση του χρήστη.
 
-Χρειάζεται το secret ANTHROPIC_API_KEY. Κόστος: περίπου 350 κλήσεις (λίγα δολάρια)· οι απαντήσεις φυλάσσονται στο
+Χρειάζεται το secret ANTHROPIC_API_KEY. Κόστος: περίπου 430 κλήσεις (περίπου 15–20 δολάρια)· οι απαντήσεις φυλάσσονται στο
 reports/research_ai_cache.json, ώστε μια νέα εκτέλεση να μην ξαναπληρώνει τα ίδια σήματα.
 Εκτέλεση: python -m bot.research_ai  → reports/research_ai.md και .json
 """
@@ -48,7 +48,7 @@ N_ANON = 240
 SEED = 7
 N_PERM = 5000
 WORKERS = 6
-MAX_CALLS = int(os.environ.get("AI_MAX_CALLS", "400"))
+MAX_CALLS = int(os.environ.get("AI_MAX_CALLS", "450"))
 CACHE = ROOT / "reports" / "research_ai_cache.json"
 ERRORS: list[str] = []
 NAMES = {"go": "πάμε", "smaller": "μικρότερα", "no": "όχι"}
