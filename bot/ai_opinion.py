@@ -42,7 +42,7 @@ given. Answer "go" (take it at normal size), "smaller" (take it at half size) or
 "smaller" only when you see a concrete reason in the data (for example an extended move far above the averages,
 an exhausted breakout, a weak or falling market, a gap or volatility problem, or bad news if news is given),
 not out of general caution. Also give p_win: your probability (0 to 1) that the trade ends with a profit.
-Write the reason in Greek, at most 25 words, plain and concrete."""
+Always write the reason in Greek (never in English, German or any other language), at most 25 words, plain and concrete."""
 
 SCHEMA = {
     "type": "object",
