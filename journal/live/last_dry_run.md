@@ -1,8 +1,10 @@
-# Τελευταία δοκιμή 2026-12-21 09:32 (Νέα Υόρκη) · OK
+# Τελευταία δοκιμή 2026-12-21 17:53 (Νέα Υόρκη) · OK
 
-- Έναρξη 21/12 09:10 Νέα Υόρκη · LIVE · ΔΟΚΙΜΗ (χωρίς εντολές)
-- Αναμονή 20′ ως τις 09:31 Νέα Υόρκη (άνοιγμα της αγοράς).
+- Έναρξη 21/12 17:52 Νέα Υόρκη · LIVE · ΔΟΚΙΜΗ (χωρίς εντολές)
 - Λογαριασμός EUR · ανοιχτές θέσεις bot: 0
 - Λογαριασμοί στη σύνδεση: 1 · τρέχων: ναι
-- Μόχλευση SHARES: 1:1 ✓
-- Ο πραγματικός λογαριασμός δεν έχει ακόμα χρήματα. Τίποτα να κάνω.
+- Άλλες θέσεις στον λογαριασμό (όχι του bot): 1
+- Έλεγχος συμβόλων: 49/49 εντάξει
+- Είδη κινήσεων λογαριασμού (72 μέρες): DEPOSIT/PROCESSED/+ ×9; πεδία: currency date dateUtc note reference size status transactionType ×1; WITHDRAWAL/PROCESSED/- ×6; TRADE/PROCESSED/- ×10; πεδία: currency date dateUtc dealId instrumentName note reference size status transactionType ×1; TRADE/PROCESSED/+ ×9; SWAP/PROCESSED/+ ×1; πεδία: currency date dateUtc instrumentName note reference size status transactionType ×1; SWAP/PROCESSED/- ×85
+- Φίλτρο αγοράς: ο Nasdaq-100 είναι κάτω από τον μέσο 150 ημερών. Χωρίς νέες αγορές σήμερα.
+- Καμία κίνηση σήμερα.
