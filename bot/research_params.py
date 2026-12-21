@@ -129,8 +129,8 @@ def run_ext(data, sigs, p: Params, risk: Risk, costs: Costs, start, end=None, ma
             row = df.loc[d]
             if positions[s]["exit_pending"]:
                 close_pos(s, row["Open"], d, positions[s]["exit_pending"])
-            else:
-                check_intraday(s, row, d)
+            else:   # στο άνοιγμα μόνο όσα άνοιξαν ήδη πέρα από stop/στόχο (τα υπόλοιπα μετά τις αγορές)
+                check_intraday(s, dict.fromkeys(("Open", "High", "Low"), row["Open"]), d)
         for s, stop, tp, dist in pending:
             if s in positions or len(positions) >= risk.max_positions or d not in data[s].index:
                 continue
@@ -152,8 +152,10 @@ def run_ext(data, sigs, p: Params, risk: Risk, costs: Costs, start, end=None, ma
             positions[s] = {"qty": qty, "entry": o, "stop": stop, "tp": math.inf if no_target else tp,
                             "dist": dist, "entry_date": d, "entry_cost": entry_cost, "fin": 0.0, "bars": 0,
                             "exit_pending": "", "hi": o}
-            check_intraday(s, row, d)
         pending = []
+        for s in list(positions):   # μέσα στη μέρα, μετά τις αγορές
+            if d in data[s].index:
+                check_intraday(s, data[s].loc[d], d)
 
         nights = (d - prev_d).days if prev_d is not None else 1
         for s, pos in positions.items():

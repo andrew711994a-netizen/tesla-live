@@ -74,6 +74,7 @@
     "use_market_filter": true,
     "max_drawdown_stop": 0.15
   },
+  "extra_closures": [],
   "earnings": {
     "_note": "Καμία αγορά αν η εταιρεία βγάζει αποτελέσματα την επόμενη συνεδρίαση (13/10/2026, μετά τη JPM). Δες reports/research_earnings.md.",
     "block_sessions": 1,

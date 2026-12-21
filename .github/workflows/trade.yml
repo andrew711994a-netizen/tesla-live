@@ -52,6 +52,7 @@ jobs:
           cache: pip
           cache-dependency-path: bot/requirements-demo.lock
       - run: pip install --require-hashes -r bot/requirements-demo.lock   # σταθερές εκδόσεις (δες bot/README.md)
+      - run: python -c "import bot.live, bot.backtest, yfinance"   # αν δεν φορτώνει, στέλνεται η ειδοποίηση πιο κάτω
       - name: Run bot
         id: bot
         env:
@@ -104,6 +105,7 @@ jobs:
           cache: pip
           cache-dependency-path: bot/requirements-live.lock
       - run: pip install --require-hashes -r bot/requirements-live.lock   # σταθερές εκδόσεις (δες bot/README.md)
+      - run: python -c "import bot.live, bot.backtest, yfinance"   # αν δεν φορτώνει, στέλνεται η ειδοποίηση πιο κάτω
       - name: Run bot (live)
         id: bot
         env:

@@ -57,6 +57,9 @@ class NYSEHolidays(AbstractHolidayCalendar):
 
 
 def market_holiday(day: pd.Timestamp) -> bool:
+    # extra_closures: έκτακτες αργίες που δεν προβλέπονται (π.χ. εθνικό πένθος), μορφή "YYYY-MM-DD"
+    if f"{day:%Y-%m-%d}" in CONFIG.get("extra_closures", []):
+        return True
     return len(NYSEHolidays().holidays(day, day)) > 0
 
 
@@ -261,34 +264,31 @@ def last_session(today: pd.Timestamp) -> pd.Timestamp:
 def sessions_between(after: pd.Timestamp, before: pd.Timestamp) -> list[pd.Timestamp]:
     """Οι συνεδριάσεις αυστηρά ανάμεσα σε δύο μέρες, από το ημερολόγιο της Νέας Υόρκης."""
     days = pd.bdate_range(after + pd.Timedelta(days=1), before - pd.Timedelta(days=1))
-    hol = set(NYSEHolidays().holidays(after, before))
-    return [d for d in days if d not in hol]
+    return [d for d in days if not market_holiday(d)]
 
 
-# Κινήσεις χρημάτων που δεν είναι αποτέλεσμα συναλλαγών (για το φρένο)
-FLOW_SIGN = {"DEPOSIT": 1, "WITHDRAWAL": -1}
+# Κινήσεις χρημάτων που δεν είναι αποτέλεσμα συναλλαγών (για το φρένο). Το size έχει ήδη πρόσημο.
+FLOW_TYPES = {"DEPOSIT", "WITHDRAWAL", "TRANSFER", "WITHDRAWAL_MONEY_BACK", "REFUND", "CHARGEBACK"}
+FLOW_DAYS = 7    # τόσες μέρες πίσω ξαναδιαβάζονται, γιατί μια ανάληψη μπορεί να ολοκληρωθεί αργότερα
+FLOW_SLOTS = 60  # σταθερό μήκος λίστας: το δημόσιο ημερολόγιο δεν δείχνει πόσες κινήσεις έγιναν
 
 
 def utc_now() -> pd.Timestamp:
     return pd.Timestamp.now(tz="UTC").tz_localize(None).floor("s")
 
 
-def net_flow(cap, start: pd.Timestamp, end: pd.Timestamp) -> float:
-    """Καταθέσεις μείον αναλήψεις στο [start, end), στο νόμισμα του λογαριασμού."""
-    total, seen = 0.0, set()
+def cash_flows(cap, start: pd.Timestamp, end: pd.Timestamp) -> dict[str, float]:
+    """Ολοκληρωμένες καταθέσεις (+) και αναλήψεις (−) στο διάστημα: κωδικός κίνησης → ποσό."""
+    key, out = os.environ.get("CAPITAL_API_KEY", "").encode(), {}
     while start < end:
         stop = min(start + pd.Timedelta(hours=23), end)
         for t in cap.transactions(start.strftime("%Y-%m-%dT%H:%M:%S"), stop.strftime("%Y-%m-%dT%H:%M:%S")):
-            kind = str(t.get("transactionType") or "").upper().replace(" ", "_")
-            status = str(t.get("status") or "PROCESSED").upper()
-            when = pd.Timestamp(t.get("dateUtc") or t.get("dateUTC") or t.get("date"))
-            key = (t.get("reference"), kind, str(when), str(t.get("size")))
-            if kind not in FLOW_SIGN or status != "PROCESSED" or key in seen or not start <= when < stop:
-                continue
-            seen.add(key)
-            total += FLOW_SIGN[kind] * abs(float(t["size"]))
+            kind = str(t.get("transactionType") or "").upper()
+            if kind in FLOW_TYPES and str(t.get("status") or "").upper() == "PROCESSED":
+                ident = f"{t.get('reference')}|{kind}|{t.get('dateUtc')}|{t.get('size')}"
+                out[_mac(key, b"flow" + ident.encode()).hex()[:12]] = float(t["size"])
         start = stop
-    return total
+    return out
 
 
 def flow_factor(equity: float, flow: float) -> float | None:
@@ -429,7 +429,9 @@ def run() -> int:
         if now.hour >= 11 and not dry and now.weekday() < 5 and not market_holiday(pd.Timestamp(now.date())):
             # Οι καθυστερημένες εκκινήσεις του GitHub δεν κάνουν συναλλαγές, αλλά βλέπουν αν χάθηκε η μέρα
             st = load_state()
-            if st.get("last_run") and st["last_run"] != str(now.date()) and st.get("missed_alert") != str(now.date()):
+            tried = max(st.get("last_run") or "", st.get("attempted") or "")
+            ready = all(os.environ.get(n, "").strip() for n in names)
+            if ready and tried != str(now.date()) and st.get("missed_alert") != str(now.date()):
                 st["missed_alert"] = str(now.date())
                 save_state(st)
                 say(f"🛑 Το bot ({env}) δεν ολοκλήρωσε τη σημερινή εκτέλεση ({now:%d/%m}). "
@@ -465,7 +467,12 @@ def run() -> int:
     retry: list[str] = []                                  # λόγοι να ξαναδοκιμάσει η επόμενη σημερινή εκκίνηση
     market_is_ok = False
     expected = last_session(today)
-    everything = set(universe) | {CONFIG["market_symbol"]}
+    # Πρώτα ο δείκτης και οι ανοιχτές θέσεις: αν το Yahoo αργεί, αυτά χρειάζονται περισσότερο
+    first = [CONFIG["market_symbol"]] + [v["symbol"] for v in load_state()["positions"].values()]
+    everything = list(dict.fromkeys(first + list(universe)))
+    # Όριο χρόνου για τις λήψεις, ώστε οι έξοδοι να μην περιμένουν ένα Yahoo που δεν απαντά
+    limit = max(trade_at.timestamp() - 2 * 60, now.timestamp() + 6 * 60)
+    clock = lambda: datetime.now(NY).timestamp()
 
     def fetch(sym: str, tries: int = 3) -> None:
         nonlocal market_is_ok
@@ -484,6 +491,9 @@ def run() -> int:
             say(f"⚠️ {sym}: δεν ήρθαν δεδομένα ({e})")
 
     for sym in everything:
+        if clock() > limit:
+            say("⚠️ Το Yahoo αργεί πολύ: σταματώ τις λήψεις για να προλάβουν οι έξοδοι.")
+            break
         fetch(sym)
 
     def behind() -> list[str]:
@@ -491,14 +501,17 @@ def run() -> int:
 
     # Όσο περιμένουμε το άνοιγμα, ξαναζητάμε ό,τι λείπει ή έμεινε πίσω (το Yahoo καμιά φορά αργεί μια μέρα)
     until = trade_at.timestamp() - 4 * 60
-    for _ in range(1 if force else 6):
+    for turn in range(1 if force else 6):
         late = behind()
-        if not late or (datetime.now(NY).timestamp() > until and _ > 0):
+        if not late or clock() > limit or (turn and clock() > until):
             break
-        time.sleep(5 if force or datetime.now(NY).timestamp() > until else 60)
+        time.sleep(5 if force or clock() > until else 60)
+        failed = 0
         for sym in late:
+            before = frames.get(sym)
             fetch(sym, tries=1)
-            if datetime.now(NY).timestamp() > trade_at.timestamp() - 2 * 60 and _ > 0:
+            failed = failed + 1 if frames.get(sym) is before else 0
+            if failed >= 5 or clock() > limit:   # δεν απαντά: όχι άλλη αναμονή σε αυτόν τον γύρο
                 break
     n_all = len(everything)
     if len(frames) < n_all:
@@ -626,8 +639,9 @@ def run() -> int:
     record = not dry                                    # το ημερολόγιο γράφει μόνο πραγματικές κινήσεις (demo ή live)
     meta = load_state() if record else {"positions": {}, "peak_equity": None}
     state = meta["positions"]
-    if record and meta.get("last_run") and not force:
-        lost = sessions_between(pd.Timestamp(meta["last_run"]), today)
+    tried = max(meta.get("last_run") or "", meta.get("attempted") or "")
+    if record and tried and not force:
+        lost = sessions_between(pd.Timestamp(tried), today)
         if lost:
             warnings.append(f"⚠️ Το bot δεν ολοκλήρωσε {len(lost)} προηγούμενες συνεδριάσεις: "
                             f"{', '.join(f'{d:%d/%m}' for d in lost[-5:])}.")
@@ -779,7 +793,11 @@ def run() -> int:
         except CapitalError as e:
             cur = None
             say(f"⚠️ Δεν μπόρεσα να διαβάσω τη μόχλευση {asset}: {e}")
-        if cur != want:
+        if cur is None:
+            allow_new = False
+            warnings.append(f"⚠️ Δεν διαβάστηκε η μόχλευση ({asset}): καμία νέα αγορά μέχρι να ξαναδοκιμαστεί.")
+            retry.append("μόχλευση")
+        elif cur != want:
             allow_new = False
             msg = (f"🛑 Η μόχλευση για {asset} είναι 1:{cur}, όχι 1:{want}. Δεν ανοίγω νέες θέσεις. "
                    f"Βάλ' την 1:{want} στις ρυθμίσεις της Capital.com.")
@@ -791,33 +809,39 @@ def run() -> int:
         if meta.get("peak_sealed") and old_peak is None:
             say("⚠️ Νέο κλειδί API: το υψηλότερο σημείο και η έναρξη του λογαριασμού μετρούν ξανά από σήμερα.")
             start_eq = None
-        start_eq = start_eq or equity
     else:
         old_peak = meta.get("peak_equity")
     # Κατάθεση ή ανάληψη δεν είναι κέρδος ή ζημιά: το υψηλότερο σημείο (και η έναρξη) μετακινούνται ανάλογα
+    flows_ok = True
     if record:
         try:
-            since = pd.Timestamp(meta["flows_to"]) if meta.get("flows_to") else equity_at
-            flow = net_flow(cap, since, equity_at)
+            key_id = _mac(os.environ.get("CAPITAL_API_KEY", "").encode(), b"flows")[:4].hex()
+            known = set(meta.get("flows_seen") or []) if meta.get("flows_key") == key_id else set()   # νέο κλειδί: από την αρχή
+            found = cash_flows(cap, equity_at - pd.Timedelta(days=FLOW_DAYS), equity_at)
+            flow = sum(v for k, v in found.items() if k not in known) if known else 0.0   # πρώτη φορά: μόνο καταγραφή
             if abs(flow) > 0.001 * equity:
                 k = flow_factor(equity, flow)
                 old_peak = float(old_peak) * k if k and old_peak else None
-                if env == "live":
-                    start_eq = start_eq * k if k else equity
+                start_eq = start_eq * k if env == "live" and k and start_eq else None
                 say("Κατάθεση ή ανάληψη από την προηγούμενη εκτέλεση: το φρένο προσαρμόστηκε, η πτώση % δεν αλλάζει."
                     if k else "Πρώτη κατάθεση στον λογαριασμό: το φρένο μετρά από σήμερα.")
-            meta["flows_to"] = str(equity_at)
-        except Exception as e:   # θα ξαναδιαβαστούν στην επόμενη εκτέλεση, από το ίδιο σημείο
-            say(f"⚠️ Δεν διάβασα καταθέσεις/αναλήψεις ({type(e).__name__}): το φρένο μένει όπως ήταν.")
-            warnings.append("⚠️ Δεν διαβάστηκαν καταθέσεις/αναλήψεις· το φρένο ίσως τις μετρά σαν κέρδος ή ζημιά.")
+            pad = [os.urandom(6).hex() for _ in range(max(0, FLOW_SLOTS - len(found)))]
+            meta["flows_seen"], meta["flows_key"] = sorted(list(found) + pad), key_id
+        except Exception as e:
+            flows_ok = False   # το υψηλότερο σημείο δεν αποθηκεύεται σήμερα: ίσως περιέχει κατάθεση
+            say(f"⚠️ Δεν διάβασα καταθέσεις/αναλήψεις ({type(e).__name__}): το αποθηκευμένο υψηλότερο σημείο μένει ως έχει.")
+            warnings.append("⚠️ Δεν διαβάστηκαν καταθέσεις/αναλήψεις: αν έγινε κάποια, το φρένο σήμερα τη μετρά σαν κέρδος ή ζημιά.")
+    if env == "live":
+        start_eq = start_eq or equity
     peak = max(float(old_peak or equity), equity)
     if env == "live":
         meta.pop("peak_equity", None)
-        meta["peak_sealed"], meta["start_sealed"] = seal(peak), seal(start_eq)
+        if flows_ok or not old_peak:
+            meta["peak_sealed"], meta["start_sealed"] = seal(peak), seal(start_eq)
         if record:   # μόνο ποσοστά
             say(f"Πραγματικός λογαριασμός: {(equity / start_eq - 1) * 100:+.1f}% από την έναρξη του bot · "
                 f"{(equity / peak - 1) * 100:+.1f}% από το υψηλότερο σημείο")
-    else:
+    elif flows_ok or not old_peak:
         meta["peak_equity"] = peak
     if equity < peak * (1 - rk["max_drawdown_stop"]):
         allow_new = False
@@ -825,6 +849,9 @@ def run() -> int:
                f"(όριο {rk['max_drawdown_stop']:.0%}). Δεν ανοίγω νέες θέσεις μέχρι να το ελέγξεις.")
         say(msg)
         actions.append(msg)
+    if allow_new and record and meta.get("buys_done") == str(today.date()):
+        allow_new = False
+        say("Οι σημερινές αγορές έχουν ήδη γίνει· η επανάληψη κοίταξε μόνο τις εξόδους.")
     if record:
         persist()
     if rk.get("use_market_filter") and not market_is_ok:
@@ -896,7 +923,9 @@ def run() -> int:
                 m = cap.market(epic)
                 rate = to_acc(m["currency"])
             except Exception as e:
-                say(f"Παράλειψη {sym}: {e}")
+                say(f"Παράλειψη {sym}: {type(e).__name__}: {e}")
+                warnings.append(f"⚠️ {sym}: υπάρχει σήμα αλλά δεν διαβάστηκε η αγορά· θα ξαναδοκιμαστεί.")
+                retry.append(f"αγορά {sym}")
                 continue
             if m["status"] != "TRADEABLE":
                 say(f"Παράλειψη {sym}: η αγορά δεν είναι ανοιχτή ({m['status']}).")
@@ -954,6 +983,8 @@ def run() -> int:
                 risk_used += dist * size * rate
                 notional_used += price * size * rate
                 available -= price * size * rate
+        if record and not any(x.startswith("αγορά ") for x in retry):
+            meta["buys_done"] = str(today.date())   # αγορές μία φορά τη μέρα, ακόμα κι αν κάποια έξοδος ξαναδοκιμαστεί
 
     if not actions:
         say("Καμία κίνηση σήμερα.")
@@ -965,6 +996,7 @@ def run() -> int:
             say(f"Θα ξαναδοκιμαστεί στην επόμενη σημερινή εκκίνηση: {', '.join(retry)}.")
         else:
             meta["last_run"] = str(today.date())
+        meta["attempted"] = str(today.date())
         save_state(meta)
         open_now = ";".join(f"{epic_to_sym[ps['epic']]}:{((float(ps['bid'] or ps['level']) / ps['level']) - 1) * 100:+.1f}%"
                             for ps in still_open if ps["level"])

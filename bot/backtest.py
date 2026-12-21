@@ -56,7 +56,7 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
         block: int = 0, exit_before: bool = False, tp_shift: float = 0.0, stop_shift: float = 0.0,
         broker_adj: float = 0.0, day_fill=None, sig_mod=None, allow: pd.Series | None = None,
         risk_scale: pd.Series | None = None, sessions: pd.DatetimeIndex | None = None,
-        brake: float = 0.0) -> dict:
+        brake: float = 0.0, sleeve: tuple[pd.DataFrame, float] | None = None) -> dict:
     """events: οι συνεδριάσεις με αποτελέσματα ανά μετοχή. block: καμία αγορά αν έρχονται αποτελέσματα στις
     επόμενες block συνεδριάσεις. exit_before: κλείσιμο στο άνοιγμα της συνεδρίασης πριν από τα αποτελέσματα.
     tp_shift/stop_shift: η Capital.com κλείνει στόχο και stop όταν η τιμή πώλησης (bid) φτάσει το επίπεδο, και
@@ -70,7 +70,9 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
     Μια στήλη risk_mult στα σήματα (μέσω sig_mod) πολλαπλασιάζει το ρίσκο ενός μόνο σήματος· μια στήλη trail
     ανεβάζει το stop μιας ανοιχτής θέσης σε εκείνο το επίπεδο (ποτέ δεν το κατεβάζει).
     sessions: οι επόμενες συνεδριάσεις, για αποτελέσματα μετά το τελευταίο κερί (εικονικό ημερολόγιο).
-    brake: το φρένο του bot· καμία νέα αγορά όσο η αξία είναι τόσο κάτω από το υψηλότερο σημείο (0 = χωρίς)."""
+    brake: το φρένο του bot· καμία νέα αγορά όσο η αξία είναι τόσο κάτω από το υψηλότερο σημείο (0 = χωρίς).
+    sleeve: μόνο για έρευνα· (κεριά ETF, ανώτατο ποσοστό) → τα αδιάθετα μπαίνουν σε ETF και πουλιούνται πρώτα όταν
+    χρειάζονται για μετοχές."""
     sigs = {s: signals(df, p) for s, df in data.items()}
     if sig_mod is not None:
         sigs = {s: sig_mod(s, sg) for s, sg in sigs.items()}
@@ -100,6 +102,16 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
     prev_d = None
     days_invested = 0
     peak, halted = initial, None
+    etf = {"q": 0.0, "avg": 0.0, "target": 0.0, "w": []}
+
+    def etf_trade(dq: float, px: float) -> None:
+        nonlocal cash
+        if dq < 0:
+            cash += -dq * px * (1 - costs.per_side) - abs(-dq * (px - etf["avg"])) * costs.fx_on_pnl
+        else:
+            cash -= dq * px * (1 + costs.per_side)
+            etf["avg"] = (etf["q"] * etf["avg"] + dq * px) / (etf["q"] + dq)
+        etf["q"] += dq
 
     bid_fill = bool(tp_shift or stop_shift or day_fill)
 
@@ -173,6 +185,9 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
             if qty * o < 0.02 * eq:
                 continue
             entry_cost = qty * o * costs.per_side
+            if sleeve and etf["q"] > 0 and cash < qty * o + entry_cost:
+                eo = sleeve[0].at[d, "Open"]
+                etf_trade(-min(etf["q"], (qty * o + entry_cost - cash) / (eo * (1 - costs.per_side)) * 1.001), eo)
             cash -= qty * o + entry_cost
             stop_b, tp_b = stop * (1 - broker_adj), tp * (1 - broker_adj)   # επίπεδα στην Capital.com
             positions[s] = {"qty": qty, "entry": o, "stop": stop_b * (1 + stop_shift), "tp": tp_b * (1 + tp_shift),
@@ -180,6 +195,13 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
                             "entry_date": d, "entry_cost": entry_cost, "fin": 0.0,
                             "bars": 0, "exit_pending": ""}
         pending = []
+        if sleeve and d in sleeve[0].index:
+            eo = sleeve[0].at[d, "Open"]
+            gap = etf["target"] - etf["q"] * eo
+            if abs(gap) > 0.10 * equity:
+                dq = max(-etf["q"], gap / eo) if gap < 0 else min(gap, max(0.0, cash) / (1 + costs.per_side)) / eo
+                if dq:
+                    etf_trade(dq, eo)
 
         # 2β) Stop και στόχοι μέσα στη μέρα, ΜΕΤΑ τις αγορές: τα χρήματα και οι θέσεις που ελευθερώνονται
         # το απόγευμα δεν υπάρχουν ακόμα στο πρωινό άνοιγμα (το παλιό backtest τα ξόδευε από το πρωί)
@@ -214,6 +236,10 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
             if d in data[s].index:
                 last_close[s] = data[s].at[d, "Close"]
         equity = cash + sum(ps["qty"] * last_close.get(s, ps["entry"]) for s, ps in positions.items())
+        if sleeve:
+            etf["px"] = sleeve[0]["Close"].asof(d)
+            equity += etf["q"] * etf["px"]
+            etf["w"].append(etf["q"] * etf["px"] / equity)
         curve.append((d, equity, cash))
         peak = max(peak, equity)
         if positions:
@@ -236,16 +262,33 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
                               float(sg.at[d, "risk_mult"]) if "risk_mult" in sg.columns else 1.0))
             cands.sort(reverse=True)
             pending = [(s, stop, tp, dist, m) for _, s, stop, tp, dist, m in cands]
+        if sleeve:   # πόσα μένουν ελεύθερα αύριο: μετά τις μετοχές που κρατάμε και τις αγορές που σχεδιάζονται
+            keep = {s: ps for s, ps in positions.items() if not ps["exit_pending"]}
+            used = sum(ps["qty"] * last_close.get(s, ps["entry"]) for s, ps in keep.items())
+            rused, n_keep = sum(ps["qty"] * ps["dist"] for ps in keep.values()), len(keep)
+            for s, stop, _, _, m in pending:
+                c = last_close[s]
+                if n_keep >= risk.max_positions or c <= stop:
+                    continue
+                q = min(equity * risk.risk_per_trade * m / (c - stop), max(0.0, risk.max_notional * equity - used) / c,
+                        max(0.0, risk.max_total_risk * equity - rused) / (c - stop))
+                if q * c >= 0.02 * equity:
+                    used, rused, n_keep = used + q * c, rused + q * (c - stop), n_keep + 1
+            etf["target"] = min(max(equity - used - 0.02 * equity, 0.0), sleeve[1] * equity)
         prev_d = d
 
     # Κλείσιμο ό,τι μένει ανοιχτό στην τελευταία τιμή
     if dates:
         for s in list(positions):
             close_pos(s, last_close.get(s, positions[s]["entry"]), dates[-1], "Τέλος")
+        if sleeve and etf["q"]:
+            etf_trade(-etf["q"], etf["px"])
+        if sleeve:
+            curve[-1] = (dates[-1], cash, cash)
     idx = [d for d, _, _ in curve]
     eq_series = pd.Series([e for _, e, _ in curve], index=idx, dtype=float)
     cash_series = pd.Series([c for _, _, c in curve], index=idx, dtype=float)   # αδιάθετα στο κλείσιμο
-    return {"trades": trades, "equity": eq_series, "cash": cash_series, "initial": initial, "halted": halted,
+    return {"trades": trades, "equity": eq_series, "cash": cash_series, "initial": initial, "halted": halted, "sleeve_w": float(np.mean(etf["w"])) if etf["w"] else 0.0,
             "exposure": days_invested / max(len(dates), 1)}
 
 
@@ -343,6 +386,9 @@ def realistic(sets: dict[str, dict], market: pd.DataFrame, p: Params, risk: Risk
            "εταιρείες που επιβίωσαν, άρα ακόμα και αυτά είναι μάλλον αισιόδοξα. Τα μερίσματα μετρούν χωρίς φόρο.", ""]
     res = {}
     for name, data in sets.items():
+        if not data:
+            out += [f"### {name}", "", "Δεν ήρθαν δεδομένα.", ""]
+            continue
         ev = {}
         for s, df in data.items():
             try:
@@ -356,8 +402,8 @@ def realistic(sets: dict[str, dict], market: pd.DataFrame, p: Params, risk: Risk
         if measure:
             steps.append(("+ εκτέλεση που αλλάζει κάθε μέρα όπως στη μέτρηση (μέσος 3 σειρών)", costs, days, ek))
         steps.append(("+ χρέωση μετατροπής 0,7% στο κέρδος/ζημιά", fee, days, ek))
-        steps.append((f"+ φρένο −{brake:.0%} χωρίς επανεκκίνηση", fee, days, ek | {"brake": brake}))
-        out += [f"### {name}", "", "| | Ανά έτος | Μέγ. πτώση | Sharpe | Συναλλαγές | Σταμάτησε από το φρένο |",
+        steps.append((f"+ φρένο −{brake:.0%} (χωρίς παρέμβαση του χρήστη)", fee, days, ek | {"brake": brake}))
+        out += [f"### {name}", "", "| | Ανά έτος | Μέγ. πτώση | Sharpe | Συναλλαγές | Πρώτη ενεργοποίηση φρένου |",
                 "|---|---|---|---|---|---|"]
         for label, cst, variants, kw in steps:
             rs = [run(data, p, risk, cst, "2016-01-01", None, market, **v, **kw) for v in variants]
