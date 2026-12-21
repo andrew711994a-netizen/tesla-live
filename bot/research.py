@@ -224,7 +224,7 @@ def main() -> None:
         out += [f"### {period}", "", HEAD] + [line(n, st, r) for n, st, r in rows] + [""]
         summary[period] = {n: st for n, st, _ in rows}
     # Από πού ήρθαν τα κέρδη της στρατηγικής 1 στα άγνωστα χρόνια (μήπως από 2–3 τυχερές μετοχές;)
-    start, end = PERIODS["2022–σήμερα (άγνωστα χρόνια)"]
+    start, end = ("2022-01-01", None)
     res = run(stocks, p, Risk(rk["risk_per_trade"], rk["max_positions"], rk["max_total_risk"],
                               rk["max_notional"], True), costs, start, end, market)
     by = pd.Series({}, dtype=float)

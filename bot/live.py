@@ -34,7 +34,7 @@ from pandas.tseries.holiday import (AbstractHolidayCalendar, GoodFriday, Holiday
                                     USMartinLutherKingJr, USMemorialDay, USPresidentsDay,
                                     USThanksgivingDay, nearest_workday, sunday_to_monday)
 
-from .capital import Capital, CapitalError
+from .capital import Capital, CapitalError, CapitalRejected
 from .data import daily, earnings_times
 from .notify import notify
 from .strategy import Params, event_sessions, market_ok, signals
@@ -85,6 +85,27 @@ def append_csv(name: str, header: str, row: list) -> None:
         if new:
             fh.write(header + "\n")
         fh.write(",".join(str(x).replace(",", ";").replace("\r", " ").replace("\n", " ") for x in row) + "\n")
+
+
+def log_day(day, env: str, row: list) -> None:
+    """Μία γραμμή ανά μέρα: αν μια επανάληψη ξανατρέξει την ίδια μέρα, οι κινήσεις ενώνονται στην ίδια γραμμή."""
+    f = JOURNAL / "daily.csv"
+    if f.exists():
+        lines = f.read_text(encoding="utf-8").splitlines()
+        if len(lines) > 1 and lines[-1].startswith(f"{day},{env},"):
+            before = lines[-1].split(",", 5)[-1]
+            row = row[:-1] + [" | ".join(x for x in (before, row[-1]) if x != "-") or "-"]
+            f.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+    append_csv("daily.csv", "date,env,equity_demo,open_positions,market_filter_ok,actions", [day, env] + row)
+
+
+def closed_on(day, env: str) -> set[str]:
+    """Μετοχές που το ημερολόγιο γράφει ότι έκλεισαν εκείνη τη μέρα (και από προηγούμενη εκτέλεση της ίδιας μέρας)."""
+    f = JOURNAL / "trades.csv"
+    if not f.exists():
+        return set()
+    t = pd.read_csv(f, dtype=str)
+    return set(t.loc[(t["close_date"] == str(day)) & (t["env"] == env), "symbol"])
 
 
 def log_trade(entry: dict, exit_date, exit_px: float, reason: str, env: str) -> None:
@@ -146,7 +167,7 @@ def update_virtual(frames: dict, p: Params, rk: dict, state: dict, sigs: dict, m
     events = {k: v for k, v in (earn or {}).items() if v is not None}
     trades = replay(data, p, risk, Costs(**CONFIG["costs"]), str(start.date()), market=market, events=events,
                     block=int(ec.get("block_sessions", 0)), exit_before=bool(ec.get("exit_before", False)),
-                    **fills())["trades"]
+                    sessions=(sess := trading_sessions(market.index, today)), **fills())["trades"]
 
     real = {(v["symbol"], v["date"]) for v in state.values()}  # ό,τι αγόρασε πραγματικά το bot
     if (JOURNAL / "trades.csv").exists():
@@ -168,7 +189,14 @@ def update_virtual(frames: dict, p: Params, rk: dict, state: dict, sigs: dict, m
     (JOURNAL / "virtual_trades.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
     holding = {t["symbol"] for t in still}
     allowed = market_is_ok or not rk["use_market_filter"]
-    new = sorted(s for s in data if allowed and s in sigs and bool(sigs[s]["long_sig"]) and s not in holding)
+    blk = int(ec.get("block_sessions", 0))
+
+    def near_results(s: str) -> bool:   # το bot δεν αγοράζει τόσο κοντά στα αποτελέσματα
+        n = sessions_to_results(events.get(s), sess, today) if blk else None
+        return n is not None and n <= blk
+
+    new = sorted(s for s in data if allowed and s in sigs and bool(sigs[s]["long_sig"]) and s not in holding
+                 and not near_results(s))
     book = {"updated": str(today.date()), "since": str(first.date()),
             "missing": sorted(set(CONFIG["universe"]) - set(data)),
             "closed": trade_stats(done),
@@ -220,6 +248,56 @@ def trading_sessions(past: pd.DatetimeIndex, today: pd.Timestamp, days: int = 15
     future = pd.bdate_range(today, today + pd.Timedelta(days=days))
     hol = set(NYSEHolidays().holidays(today, today + pd.Timedelta(days=days)))
     return past[past < today].union(pd.DatetimeIndex([d for d in future if d not in hol]))
+
+
+def last_session(today: pd.Timestamp) -> pd.Timestamp:
+    """Η τελευταία συνεδρίαση πριν από σήμερα, από το ημερολόγιο της Νέας Υόρκης."""
+    d = today - pd.Timedelta(days=1)
+    while d.weekday() >= 5 or market_holiday(d):
+        d -= pd.Timedelta(days=1)
+    return d
+
+
+def sessions_between(after: pd.Timestamp, before: pd.Timestamp) -> list[pd.Timestamp]:
+    """Οι συνεδριάσεις αυστηρά ανάμεσα σε δύο μέρες, από το ημερολόγιο της Νέας Υόρκης."""
+    days = pd.bdate_range(after + pd.Timedelta(days=1), before - pd.Timedelta(days=1))
+    hol = set(NYSEHolidays().holidays(after, before))
+    return [d for d in days if d not in hol]
+
+
+# Κινήσεις χρημάτων που δεν είναι αποτέλεσμα συναλλαγών (για το φρένο)
+FLOW_SIGN = {"DEPOSIT": 1, "WITHDRAWAL": -1}
+
+
+def utc_now() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="UTC").tz_localize(None).floor("s")
+
+
+def net_flow(cap, start: pd.Timestamp, end: pd.Timestamp) -> float:
+    """Καταθέσεις μείον αναλήψεις στο [start, end), στο νόμισμα του λογαριασμού."""
+    total, seen = 0.0, set()
+    while start < end:
+        stop = min(start + pd.Timedelta(hours=23), end)
+        for t in cap.transactions(start.strftime("%Y-%m-%dT%H:%M:%S"), stop.strftime("%Y-%m-%dT%H:%M:%S")):
+            kind = str(t.get("transactionType") or "").upper().replace(" ", "_")
+            status = str(t.get("status") or "PROCESSED").upper()
+            when = pd.Timestamp(t.get("dateUtc") or t.get("dateUTC") or t.get("date"))
+            key = (t.get("reference"), kind, str(when), str(t.get("size")))
+            if kind not in FLOW_SIGN or status != "PROCESSED" or key in seen or not start <= when < stop:
+                continue
+            seen.add(key)
+            total += FLOW_SIGN[kind] * abs(float(t["size"]))
+        start = stop
+    return total
+
+
+def flow_factor(equity: float, flow: float) -> float | None:
+    """Με τι πολλαπλασιάζεται το υψηλότερο σημείο ώστε η πτώση % να μείνει ίδια μετά από κατάθεση/ανάληψη.
+
+    None: πριν από την κίνηση ο λογαριασμός ήταν ουσιαστικά άδειος, άρα η μέτρηση αρχίζει από την αρχή.
+    """
+    before = equity - flow
+    return equity / before if before > 0.02 * equity else None
 
 
 def earnings_calendar(symbols, sessions: pd.DatetimeIndex) -> dict[str, list[pd.Timestamp] | None]:
@@ -340,7 +418,7 @@ def run() -> int:
         say("Άρνηση: ο live λογαριασμός χρειάζεται ALLOW_LIVE=I_UNDERSTAND_THE_RISK.")
         return 1
     names = ["CAPITAL_API_KEY", "CAPITAL_IDENTIFIER", "CAPITAL_PASSWORD"]
-    if env == "live" and not any(os.environ.get(n, "").strip() for n in names):
+    if env == "live" and dry_flag() and not any(os.environ.get(n, "").strip() for n in names):
         print("Δεν έχουν οριστεί ακόμα τα στοιχεία του πραγματικού λογαριασμού (CAPITAL_LIVE_*). Τίποτα να κάνω.")
         return SKIP
     dry = dry_flag()
@@ -348,6 +426,16 @@ def run() -> int:
     now = datetime.now(NY)
     trade_at = now.replace(hour=TRADE_AT[0], minute=TRADE_AT[1], second=0, microsecond=0)
     if not force:
+        if now.hour >= 11 and not dry and now.weekday() < 5 and not market_holiday(pd.Timestamp(now.date())):
+            # Οι καθυστερημένες εκκινήσεις του GitHub δεν κάνουν συναλλαγές, αλλά βλέπουν αν χάθηκε η μέρα
+            st = load_state()
+            if st.get("last_run") and st["last_run"] != str(now.date()) and st.get("missed_alert") != str(now.date()):
+                st["missed_alert"] = str(now.date())
+                save_state(st)
+                say(f"🛑 Το bot ({env}) δεν ολοκλήρωσε τη σημερινή εκτέλεση ({now:%d/%m}). "
+                    "Τα stop και οι στόχοι μένουν ενεργά στην Capital.com.")
+                notify(f"Bot {env}: χάθηκε η σημερινή εκτέλεση", log[-1])
+                return 1
         if now.weekday() >= 5 or (trade_at - now).total_seconds() > MAX_WAIT_MIN * 60 or now.hour >= 11:
             print(f"Εκτός παραθύρου εκτέλεσης ({now:%a %H:%M} Νέα Υόρκη). Τίποτα να κάνω.")
             return SKIP
@@ -374,11 +462,18 @@ def run() -> int:
     bars: dict[str, pd.DatetimeIndex] = {}
     frames: dict[str, pd.DataFrame] = {}
     warnings: list[str] = []                               # προβλήματα δεδομένων: πάνε και στην ειδοποίηση
+    retry: list[str] = []                                  # λόγοι να ξαναδοκιμάσει η επόμενη σημερινή εκκίνηση
     market_is_ok = False
-    for sym in set(universe) | {CONFIG["market_symbol"]}:
+    expected = last_session(today)
+    everything = set(universe) | {CONFIG["market_symbol"]}
+
+    def fetch(sym: str, tries: int = 3) -> None:
+        nonlocal market_is_ok
         try:
-            df = daily(sym, start=start)
+            df = daily(sym, start=start, tries=tries)
             df = df[df.index < today]                      # χωρίς το μισό κερί της σημερινής μέρας
+            recent = [d for d in df.index[-10:] if d.weekday() >= 5 or market_holiday(d)]
+            df = df.drop(index=recent)                     # κεριά σε μέρα χωρίς συνεδρίαση: λάθος του Yahoo
             sg = signals(df, p)
             sigs[sym] = sg.iloc[-1]
             bars[sym] = df.index                           # για μέτρηση ημερών σε θέση
@@ -387,22 +482,41 @@ def run() -> int:
                 market_is_ok = bool(market_ok(df, p).iloc[-1])
         except Exception as e:
             say(f"⚠️ {sym}: δεν ήρθαν δεδομένα ({e})")
-    n_all = len(set(universe) | {CONFIG["market_symbol"]})
+
+    for sym in everything:
+        fetch(sym)
+
+    def behind() -> list[str]:
+        return sorted(s for s in everything if s not in frames or frames[s].index[-1] < expected)
+
+    # Όσο περιμένουμε το άνοιγμα, ξαναζητάμε ό,τι λείπει ή έμεινε πίσω (το Yahoo καμιά φορά αργεί μια μέρα)
+    until = trade_at.timestamp() - 4 * 60
+    for _ in range(1 if force else 6):
+        late = behind()
+        if not late or (datetime.now(NY).timestamp() > until and _ > 0):
+            break
+        time.sleep(5 if force or datetime.now(NY).timestamp() > until else 60)
+        for sym in late:
+            fetch(sym, tries=1)
+            if datetime.now(NY).timestamp() > trade_at.timestamp() - 2 * 60 and _ > 0:
+                break
+    n_all = len(everything)
     if len(frames) < n_all:
         warnings.append(f"⚠️ Δεδομένα Yahoo μόνο για {len(frames)}/{n_all} σύμβολα.")
     # Μόνο φρέσκα δεδομένα: χωρίς το τελευταίο κερί της αγοράς, τα σήματα μιας μετοχής είναι παλιά
     if frames:
-        last_day = max(df.index[-1] for df in frames.values())
-        stale = sorted(s for s, df in frames.items() if df.index[-1] < last_day)
+        stale = sorted(s for s, df in frames.items() if df.index[-1] < expected)
         for sym in stale:
             say(f"⚠️ {sym}: παλιά δεδομένα (τελευταίο κερί {frames[sym].index[-1]:%d/%m}), χωρίς σήμα σήμερα.")
             sigs.pop(sym, None)
         if stale:
-            warnings.append(f"⚠️ Παλιά δεδομένα (αγνοήθηκαν σήμερα): {', '.join(stale)}.")
+            names_txt = ", ".join(stale) if len(stale) <= 10 else f"{len(stale)} σύμβολα"
+            warnings.append(f"⚠️ Παλιά δεδομένα (αγνοήθηκαν σήμερα): {names_txt}.")
     if CONFIG["market_symbol"] not in sigs:
         market_is_ok = False
         say("Χωρίς δεδομένα αγοράς, δεν ανοίγω νέες θέσεις σήμερα.")
-        warnings.append("⚠️ Χωρίς δεδομένα για τον Nasdaq-100: καμία νέα θέση σήμερα.")
+        warnings.append("⚠️ Χωρίς φρέσκα δεδομένα για τον Nasdaq-100: καμία νέα θέση.")
+        retry.append("δεδομένα Nasdaq-100")
 
     # Ημερολόγιο αποτελεσμάτων: καμία αγορά λίγο πριν τα αποτελέσματα, κλείσιμο την προηγούμενη συνεδρίαση
     earn_cfg = CONFIG.get("earnings", {})
@@ -430,7 +544,7 @@ def run() -> int:
     # 2) Σύνδεση με την Capital.com
     missing = [n.replace("CAPITAL_", "CAPITAL_LIVE_") if env == "live" else n
                for n in names if not os.environ.get(n, "").strip()]
-    if len(missing) == len(names):
+    if len(missing) == len(names) and (env != "live" or dry):
         say("Δεν έχουν οριστεί τα στοιχεία σύνδεσης (GitHub Secrets). Δες το bot/README.md. Τίποτα να κάνω.")
         return 0
     if missing:
@@ -458,7 +572,7 @@ def run() -> int:
         say(f"Σφάλμα Capital.com: {e}")
         notify("Bot: σφάλμα σύνδεσης", "\n".join(log))
         return 1
-    equity = acc["equity"]
+    equity, equity_at = acc["equity"], utc_now()
     say(f"Λογαριασμός {acc['currency']} · ανοιχτές θέσεις bot: {len(positions)}")
     if env == "demo":   # εικονικά χρήματα: τα ποσά βοηθούν στον έλεγχο
         say(f"Demo: υπόλοιπο {acc['balance']:.2f} · χωρίς ανοιχτά {acc['deposit']:.2f} · "
@@ -507,11 +621,29 @@ def run() -> int:
                 bad.append(f"{sym} ({str(e)[:60]})")
         say(f"Έλεγχος συμβόλων: {len(universe) - len(bad)}/{len(universe)} εντάξει" +
             (f" · προβλήματα: {', '.join(bad)}" if bad else ""))
+        try:   # μόνο είδη κινήσεων, ποτέ ποσά: τα χρειάζεται το φρένο για καταθέσεις/αναλήψεις
+            kinds: dict[str, int] = {}
+            for back in range(75):
+                e_ = equity_at - pd.Timedelta(hours=23 * back)
+                s_ = e_ - pd.Timedelta(hours=23)
+                for t in cap.transactions(s_.strftime("%Y-%m-%dT%H:%M:%S"), e_.strftime("%Y-%m-%dT%H:%M:%S")):
+                    k_ = f"{t.get('transactionType')}/{t.get('status')}/{'-' if str(t.get('size')).startswith('-') else '+'}"
+                    kinds[k_] = kinds.get(k_, 0) + 1
+                    kinds["πεδία: " + " ".join(sorted(t))] = 1
+            say("Είδη κινήσεων λογαριασμού (72 μέρες): " + ("; ".join(f"{k} ×{v}" for k, v in kinds.items()) or "καμία"))
+        except Exception as e:
+            say(f"⚠️ Δεν διάβασα τις κινήσεις του λογαριασμού: {type(e).__name__}: {e}")
     epic_to_sym = {v: k for k, v in universe.items()}
     actions: list[str] = []
     record = not dry                                    # το ημερολόγιο γράφει μόνο πραγματικές κινήσεις (demo ή live)
     meta = load_state() if record else {"positions": {}, "peak_equity": None}
     state = meta["positions"]
+    if record and meta.get("last_run") and not force:
+        lost = sessions_between(pd.Timestamp(meta["last_run"]), today)
+        if lost:
+            warnings.append(f"⚠️ Το bot δεν ολοκλήρωσε {len(lost)} προηγούμενες συνεδριάσεις: "
+                            f"{', '.join(f'{d:%d/%m}' for d in lost[-5:])}.")
+            say(warnings[-1])
 
     def persist() -> None:
         if record:
@@ -528,7 +660,17 @@ def run() -> int:
         except Exception as e:
             say(f"⚠️ Δεύτερη ανάγνωση θέσεων απέτυχε ({type(e).__name__}).")
     unverified: list[str] = []          # λείπουν από την Capital.com χωρίς απόδειξη κλεισίματος
-    closed_today: set[str] = set()      # έκλεισαν στην Capital.com πριν το σημερινό άνοιγμα (π.χ. stop)
+    # Έκλεισαν σήμερα: από προηγούμενη σημερινή εκτέλεση, ή στην Capital.com πριν το άνοιγμα (π.χ. stop)
+    closed_today: set[str] = closed_on(today.date(), env) if record else set()
+    for ps in positions:   # split μετοχής: η Capital.com αλλάζει την τιμή αγοράς, άρα και το ημερολόγιο
+        entry = state.get(ps["epic"])
+        ratio = ps["level"] / entry["entry"] if entry and entry["entry"] and ps["level"] else 1.0
+        if not 0.8 < ratio < 1.25:
+            for k in ("entry", "stop", "tp"):
+                entry[k] = float(entry[k]) * ratio
+            entry["deal_id"] = ps["deal_id"]
+            persist()
+            say(f"Προσαρμογή ημερολογίου για split στη {entry['symbol']} (×{ratio:.3f}).")
     for epic, entry in list(state.items()):
         if epic in live_epics:
             continue
@@ -561,6 +703,9 @@ def run() -> int:
             unverified.append(entry["symbol"])
             say(f"⚠️ Η {entry['symbol']} δεν φαίνεται στην Capital.com, αλλά δεν βρέθηκε κλείσιμο. Τη κρατώ στο ημερολόγιο.")
             continue
+        if abs(px / entry["entry"] - 1) > 0.4:
+            warnings.append(f"⚠️ {entry['symbol']}: ασυνήθιστο αποτέλεσμα {(px / entry['entry'] - 1) * 100:+.0f}% "
+                            "(ίσως split). Έλεγξέ το στην εφαρμογή.")
         log_trade(entry, close_day, px, why, env)
         say(f"Έκλεισε στην Capital.com: {entry['symbol']} · {why} · {(px / entry['entry'] - 1) * 100:+.1f}%")
         state.pop(epic)
@@ -588,14 +733,21 @@ def run() -> int:
     for ps in positions:
         sym = epic_to_sym[ps["epic"]]
         sg = sigs.get(sym)
-        if sg is None:
-            continue
         created = today
         if ps["created"]:
             c = pd.Timestamp(ps["created"])
             created = (c.tz_convert(None) if c.tzinfo is not None else c).normalize()
-        held = int((bars[sym] > created).sum())
-        reason = "Χρόνος" if held >= p.max_bars else ("Τάση" if p.trend_exit and bool(sg["trend_broken"]) else "")
+        if sg is None:   # χωρίς φρέσκα δεδομένα: οι μέρες μετριούνται από το ημερολόγιο της αγοράς
+            held = len(sessions_between(created, today))
+        else:
+            held = int((bars[sym] > created).sum())
+        broken = sg is not None and p.trend_exit and bool(sg["trend_broken"])
+        reason = "Χρόνος" if held >= p.max_bars else ("Τάση" if broken else "")
+        if sg is None and not reason:
+            warnings.append(f"⚠️ {sym}: ανοιχτή θέση χωρίς φρέσκα δεδομένα, δεν ελέγχθηκε η έξοδος τάσης "
+                            "(το stop μένει ενεργό).")
+            say(warnings[-1])
+            retry.append(f"έξοδος {sym}")
         if not reason and exit_before and sessions_to_results(earn.get(sym), sessions, today) == 1:
             reason = "Αποτελέσματα αύριο"
         if not reason:
@@ -605,13 +757,14 @@ def run() -> int:
         if not dry:
             try:
                 conf = cap.close(ps["deal_id"])
-                exit_px = float(conf.get("level") or ps.get("bid") or sg["close"])
+                exit_px = float(conf.get("level") or ps.get("bid") or ps["level"])
                 if ps["epic"] in state:
                     log_trade(state.pop(ps["epic"]), today.date(), exit_px, reason, env)
                     persist()
             except Exception as e:   # και σφάλμα δικτύου: δεν ξέρουμε αν έκλεισε, άρα όχι νέες αγορές σήμερα
                 msg += f" · ΑΠΕΤΥΧΕ: {type(e).__name__}: {e}"
                 uncertain = True
+                retry.append(f"κλείσιμο {sym}")
         actions.append(msg)
         say(msg)
     closed = {a.split()[1] for a in actions if a.startswith("ΚΛΕΙΣΙΜΟ") and "ΑΠΕΤΥΧΕ" not in a}
@@ -620,7 +773,7 @@ def run() -> int:
         try:
             fresh = cap.account()
             if fresh["equity"] > 0:
-                acc, equity = fresh, fresh["equity"]
+                acc, equity, equity_at = fresh, fresh["equity"], utc_now()
         except Exception as e:
             say(f"⚠️ Δεν ξαναδιάβασα τον λογαριασμό μετά τα κλεισίματα ({type(e).__name__}).")
     closed |= closed_today   # όπως το backtest: όχι ξανά αγορά τη μέρα που έκλεισε (και από stop πριν το άνοιγμα)
@@ -628,8 +781,8 @@ def run() -> int:
     # 4) Όρια προστασίας
     allow_new = not unverified and not uncertain
     if uncertain:
-        say("⚠️ Ένα κλείσιμο δεν επιβεβαιώθηκε: καμία νέα αγορά σήμερα.")
-        warnings.append("⚠️ Ένα κλείσιμο δεν επιβεβαιώθηκε (σφάλμα δικτύου). Έλεγξε τις θέσεις στην εφαρμογή.")
+        say("⚠️ Ένα κλείσιμο δεν επιβεβαιώθηκε: καμία νέα αγορά μέχρι να ξαναδοκιμαστεί.")
+        warnings.append("⚠️ Ένα κλείσιμο δεν επιβεβαιώθηκε. Θα ξαναδοκιμαστεί· έλεγξε και τις θέσεις στην εφαρμογή.")
     # Το bot ΔΕΝ αλλάζει ρυθμίσεις λογαριασμού: μόνο ελέγχει ότι η μόχλευση είναι 1:1
     # (χωρίς 1:1 η Capital.com χρεώνει χρέωση νύχτας και η στρατηγική δεν βγαίνει).
     for asset, want in CONFIG.get("leverage", {}).items():
@@ -653,11 +806,27 @@ def run() -> int:
         start_eq = start_eq or equity
     else:
         old_peak = meta.get("peak_equity")
+    # Κατάθεση ή ανάληψη δεν είναι κέρδος ή ζημιά: το υψηλότερο σημείο (και η έναρξη) μετακινούνται ανάλογα
+    if record:
+        try:
+            since = pd.Timestamp(meta["flows_to"]) if meta.get("flows_to") else equity_at
+            flow = net_flow(cap, since, equity_at)
+            if abs(flow) > 0.001 * equity:
+                k = flow_factor(equity, flow)
+                old_peak = float(old_peak) * k if k and old_peak else None
+                if env == "live":
+                    start_eq = start_eq * k if k else equity
+                say("Κατάθεση ή ανάληψη από την προηγούμενη εκτέλεση: το φρένο προσαρμόστηκε, η πτώση % δεν αλλάζει."
+                    if k else "Πρώτη κατάθεση στον λογαριασμό: το φρένο μετρά από σήμερα.")
+            meta["flows_to"] = str(equity_at)
+        except Exception as e:   # θα ξαναδιαβαστούν στην επόμενη εκτέλεση, από το ίδιο σημείο
+            say(f"⚠️ Δεν διάβασα καταθέσεις/αναλήψεις ({type(e).__name__}): το φρένο μένει όπως ήταν.")
+            warnings.append("⚠️ Δεν διαβάστηκαν καταθέσεις/αναλήψεις· το φρένο ίσως τις μετρά σαν κέρδος ή ζημιά.")
     peak = max(float(old_peak or equity), equity)
     if env == "live":
         meta.pop("peak_equity", None)
         meta["peak_sealed"], meta["start_sealed"] = seal(peak), seal(start_eq)
-        if record:   # μόνο ποσοστά (οι καταθέσεις και οι αναλήψεις μετράνε κι αυτές)
+        if record:   # μόνο ποσοστά
             say(f"Πραγματικός λογαριασμός: {(equity / start_eq - 1) * 100:+.1f}% από την έναρξη του bot · "
                 f"{(equity / peak - 1) * 100:+.1f}% από το υψηλότερο σημείο")
     else:
@@ -668,6 +837,8 @@ def run() -> int:
                f"(όριο {rk['max_drawdown_stop']:.0%}). Δεν ανοίγω νέες θέσεις μέχρι να το ελέγξεις.")
         say(msg)
         actions.append(msg)
+    if record:
+        persist()
     if rk.get("use_market_filter") and not market_is_ok:
         allow_new = False
         say(f"Φίλτρο αγοράς: ο Nasdaq-100 είναι κάτω από τον μέσο {p.ema_slow} ημερών. Χωρίς νέες αγορές σήμερα.")
@@ -680,6 +851,14 @@ def run() -> int:
             rates[cur] = fx_rate(cur, acc["currency"])
         return rates[cur]
 
+    if allow_new and any(bool(sg["long_sig"]) for s, sg in sigs.items() if s in universe):
+        try:
+            to_acc("USD")
+        except Exception:
+            allow_new = False
+            warnings.append("⚠️ Δεν ήρθε η ισοτιμία του δολαρίου: καμία νέα αγορά μέχρι να ξαναδοκιμαστεί.")
+            say(warnings[-1])
+            retry.append("ισοτιμία")
     risk_used = notional_used = 0.0
     if allow_new:
         try:
@@ -691,6 +870,8 @@ def run() -> int:
         except Exception as e:
             allow_new = False
             say(f"⚠️ Δεν υπολογίστηκε το ρίσκο των ανοιχτών θέσεων ({e}). Χωρίς νέες θέσεις σήμερα.")
+            warnings.append("⚠️ Δεν υπολογίστηκε το ρίσκο των ανοιχτών θέσεων: καμία νέα αγορά.")
+            retry.append("ρίσκο θέσεων")
     if allow_new:
         cands = []
         for sym, epic in universe.items():
@@ -765,11 +946,11 @@ def run() -> int:
                     state[epic] = {"symbol": sym, "date": str(today.date()), "entry": float(conf.get("level") or price),
                                    "stop": stop, "tp": tp, "kind": sg["kind"], "deal_id": deal}
                     persist()
-                except CapitalError as e:      # η Capital.com απέρριψε την εντολή: δεν δεσμεύει χρήματα
+                except CapitalRejected as e:   # σίγουρα δεν άνοιξε: δεν δεσμεύει χρήματα
                     msg += f" · ΑΠΕΤΥΧΕ: {e}"
                     ok = False
                 except Exception as e:
-                    # Σφάλμα δικτύου: ίσως άνοιξε. Αν άνοιξε, μπαίνει αμέσως στο ημερολόγιο· μετά η εκτέλεση
+                    # Σφάλμα δικτύου ή της Capital.com: ίσως άνοιξε. Αν άνοιξε, μπαίνει αμέσως στο ημερολόγιο· μετά η εκτέλεση
                     # σταματά ως αποτυχημένη, ώστε η επόμενη εκκίνηση να ξαναδοκιμάσει (βλέπει τις θέσεις, χωρίς διπλές)
                     say(f"{msg} · ΑΠΕΤΥΧΕ: {type(e).__name__}: {e}")
                     try:
@@ -792,13 +973,15 @@ def run() -> int:
         JOURNAL.mkdir(parents=True, exist_ok=True)
         (JOURNAL / DRY_MARK).write_text(json.dumps({"last_run": str(today.date())}), encoding="utf-8")
     if record:
-        meta["last_run"] = str(today.date())
+        if retry:   # χωρίς σημάδι «έτρεξε»: η επόμενη σημερινή εκκίνηση ξαναδοκιμάζει (δεν ξαναγοράζει ό,τι έκλεισε)
+            say(f"Θα ξαναδοκιμαστεί στην επόμενη σημερινή εκκίνηση: {', '.join(retry)}.")
+        else:
+            meta["last_run"] = str(today.date())
         save_state(meta)
         open_now = ";".join(f"{epic_to_sym[ps['epic']]}:{((float(ps['bid'] or ps['level']) / ps['level']) - 1) * 100:+.1f}%"
                             for ps in still_open if ps["level"])
-        append_csv("daily.csv", "date,env,equity_demo,open_positions,market_filter_ok,actions",
-                   [today.date(), env, f"{equity:.2f}" if env == "demo" else "", open_now or "-",
-                    market_is_ok, " | ".join(actions) or "-"])
+        log_day(today.date(), env, [f"{equity:.2f}" if env == "demo" else "", open_now or "-",
+                                    market_is_ok, " | ".join(actions).replace(",", ";") or "-"])
         try:   # μόνο καταγραφή: ένα σφάλμα εδώ δεν επηρεάζει τις πραγματικές συναλλαγές
             if block or exit_before:
                 earn |= earnings_calendar([s for s in universe if s not in earn], sessions)
@@ -813,11 +996,17 @@ def run() -> int:
                 say(f"⚠️ AI γνώμη: {type(e).__name__}")
     title = (f"Bot {env}{' (δοκιμή)' if dry else ''}: " + (f"{len(actions)} κινήσεις" if actions else "καμία κίνηση")
              + (" ⚠️" if warnings else ""))
-    notify(title, "\n".join(warnings + actions) or "Δεν υπήρξαν σήματα σήμερα.")
+    body = "\n".join(warnings + actions) or "Δεν υπήρξαν σήματα σήμερα."
+    alert = f"{today.date()} {hashlib.sha256(body.encode()).hexdigest()[:12]}"
+    if not record or meta.get("last_alert") != alert:   # η επανάληψη δεν ξαναστέλνει το ίδιο μήνυμα
+        notify(title, body)
+    if record:
+        meta["last_alert"] = alert
+        save_state(meta)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         Path(summary).write_text("\n\n".join(log), encoding="utf-8")
-    return 0
+    return 1 if record and retry else 0
 
 
 if __name__ == "__main__":

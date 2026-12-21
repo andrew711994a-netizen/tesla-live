@@ -23,7 +23,7 @@ CONFIG = json.loads((Path(__file__).parent / "config.json").read_text(encoding="
 PERIODS = {
     "Όλη η περίοδος": ("2016-01-01", None),
     "2016–2021 (εκπαίδευση)": ("2016-01-01", "2021-12-31"),
-    "2022–σήμερα (άγνωστα χρόνια)": ("2022-01-01", None),
+    "2022–σήμερα (χρησιμοποιήθηκε κι αυτό στην επιλογή κανόνων)": ("2022-01-01", None),
 }
 
 
@@ -40,6 +40,7 @@ class Risk:
 class Costs:
     per_side: float = 0.001
     financing_annual: float = 0.08
+    fx_on_pnl: float = 0.0      # χρέωση μετατροπής νομίσματος πάνω στο κέρδος ή τη ζημιά κάθε κλεισίματος
 
 
 def fills() -> dict:
@@ -54,7 +55,8 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
         initial: float = 10_000.0, events: dict[str, list[pd.Timestamp]] | None = None,
         block: int = 0, exit_before: bool = False, tp_shift: float = 0.0, stop_shift: float = 0.0,
         broker_adj: float = 0.0, day_fill=None, sig_mod=None, allow: pd.Series | None = None,
-        risk_scale: pd.Series | None = None) -> dict:
+        risk_scale: pd.Series | None = None, sessions: pd.DatetimeIndex | None = None,
+        brake: float = 0.0) -> dict:
     """events: οι συνεδριάσεις με αποτελέσματα ανά μετοχή. block: καμία αγορά αν έρχονται αποτελέσματα στις
     επόμενες block συνεδριάσεις. exit_before: κλείσιμο στο άνοιγμα της συνεδρίασης πριν από τα αποτελέσματα.
     tp_shift/stop_shift: η Capital.com κλείνει στόχο και stop όταν η τιμή πώλησης (bid) φτάσει το επίπεδο, και
@@ -66,7 +68,9 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
     sig_mod / allow / risk_scale: μόνο για έρευνα· αλλαγή των σημάτων ανά μετοχή, επιπλέον φίλτρο νέων αγορών
     (μέρα του σήματος → True/False) και πολλαπλασιαστής του ρίσκου ανά συναλλαγή (μέρα αγοράς → αριθμός).
     Μια στήλη risk_mult στα σήματα (μέσω sig_mod) πολλαπλασιάζει το ρίσκο ενός μόνο σήματος· μια στήλη trail
-    ανεβάζει το stop μιας ανοιχτής θέσης σε εκείνο το επίπεδο (ποτέ δεν το κατεβάζει)."""
+    ανεβάζει το stop μιας ανοιχτής θέσης σε εκείνο το επίπεδο (ποτέ δεν το κατεβάζει).
+    sessions: οι επόμενες συνεδριάσεις, για αποτελέσματα μετά το τελευταίο κερί (εικονικό ημερολόγιο).
+    brake: το φρένο του bot· καμία νέα αγορά όσο η αξία είναι τόσο κάτω από το υψηλότερο σημείο (0 = χωρίς)."""
     sigs = {s: signals(df, p) for s, df in data.items()}
     if sig_mod is not None:
         sigs = {s: sig_mod(s, sg) for s, sg in sigs.items()}
@@ -75,6 +79,8 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
     dates = sorted(set().union(*[df.index for df in data.values()]))
     dates = [d for d in dates if d >= pd.Timestamp(start) and (end_ts is None or d <= end_ts)]
     pos_of = {d: i for i, d in enumerate(dates)}
+    if sessions is not None and dates and end_ts is None:
+        pos_of |= {s: len(dates) + k for k, s in enumerate(sessions[sessions > dates[-1]])}
     ev_idx = {sym: sorted(pos_of[e] for e in evs if e in pos_of) for sym, evs in (events or {}).items()}
 
     def to_event(sym: str, i: int) -> int | None:
@@ -93,6 +99,7 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
     last_close: dict[str, float] = {}
     prev_d = None
     days_invested = 0
+    peak, halted = initial, None
 
     bid_fill = bool(tp_shift or stop_shift or day_fill)
 
@@ -101,31 +108,40 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
         nonlocal cash
         pos = positions.pop(s)
         exit_cost = 0.0 if at_level else pos["qty"] * px * costs.per_side
+        exit_cost += abs(pos["qty"] * (px - pos["entry"])) * costs.fx_on_pnl
         cash += pos["qty"] * px - exit_cost
         pnl = pos["qty"] * (px - pos["entry"]) - pos["entry_cost"] - exit_cost - pos["fin"]
         trades.append({"symbol": s, "entry_date": pos["entry_date"], "exit_date": d,
                        "entry": pos["entry"], "exit": px, "qty": pos["qty"], "pnl": pnl,
                        "r": pnl / (pos["qty"] * pos["dist"]), "reason": reason})
 
-    def check_intraday(s: str, row, d) -> bool:
+    def levels(s: str, d) -> tuple[float, float]:
+        """Πού πρέπει να φτάσει το Yahoo για να εκτελεστούν stop και στόχος."""
         pos = positions[s]
-        o, h, l = row["Open"], row["High"], row["Low"]
-        stop_t, tp_t = pos["stop"], pos["tp"]   # πού πρέπει να φτάσει το Yahoo για να εκτελεστούν
-        if day_fill is not None:
-            ts_d, ss_d = day_fill(s, d)
-            stop_t, tp_t = pos["stop_lvl"] * (1 + ss_d), pos["tp_lvl"] * (1 + ts_d)
-        if pos["entry_date"] != d and o <= stop_t:
-            close_pos(s, o, d, "Stop"); return True
-        if l <= stop_t:
-            close_pos(s, pos["stop_lvl"], d, "Stop", bid_fill); return True
-        if pos["entry_date"] != d and o >= tp_t:
-            close_pos(s, o, d, "Στόχος"); return True
-        if h >= tp_t:
-            close_pos(s, pos["tp_lvl"], d, "Στόχος", bid_fill); return True
-        return False
+        if day_fill is None:
+            return pos["stop"], pos["tp"]
+        ts_d, ss_d = day_fill(s, d)
+        return pos["stop_lvl"] * (1 + ss_d), pos["tp_lvl"] * (1 + ts_d)
+
+    def check_open(s: str, row, d) -> None:
+        """Παλιά θέση που ανοίγει ήδη πέρα από το stop ή τον στόχο: πώληση στο άνοιγμα."""
+        stop_t, tp_t = levels(s, d)
+        if row["Open"] <= stop_t:
+            close_pos(s, row["Open"], d, "Stop")
+        elif row["Open"] >= tp_t:
+            close_pos(s, row["Open"], d, "Στόχος")
+
+    def check_intraday(s: str, row, d) -> None:
+        """Μέσα στη μέρα· αν πιάστηκαν και τα δύο επίπεδα, μετράει το stop."""
+        pos = positions[s]
+        stop_t, tp_t = levels(s, d)
+        if row["Low"] <= stop_t:
+            close_pos(s, pos["stop_lvl"], d, "Stop", bid_fill)
+        elif row["High"] >= tp_t:
+            close_pos(s, pos["tp_lvl"], d, "Στόχος", bid_fill)
 
     for d in dates:
-        # 1) Έξοδοι στο άνοιγμα και μέσα στη μέρα
+        # 1) Έξοδοι στο άνοιγμα
         for s in list(positions):
             df = data[s]
             if d not in df.index:
@@ -134,7 +150,7 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
             if positions[s]["exit_pending"]:
                 close_pos(s, row["Open"], d, positions[s]["exit_pending"])
             else:
-                check_intraday(s, row, d)
+                check_open(s, row, d)
 
         # 2) Νέες θέσεις στο άνοιγμα (από σήματα της χθεσινής μέρας)
         for s, stop, tp, dist, smult in pending:
@@ -163,8 +179,13 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
                             "stop_lvl": stop_b, "tp_lvl": tp_b, "dist": dist,
                             "entry_date": d, "entry_cost": entry_cost, "fin": 0.0,
                             "bars": 0, "exit_pending": ""}
-            check_intraday(s, row, d)
         pending = []
+
+        # 2β) Stop και στόχοι μέσα στη μέρα, ΜΕΤΑ τις αγορές: τα χρήματα και οι θέσεις που ελευθερώνονται
+        # το απόγευμα δεν υπάρχουν ακόμα στο πρωινό άνοιγμα (το παλιό backtest τα ξόδευε από το πρωί)
+        for s in list(positions):
+            if d in data[s].index:
+                check_intraday(s, data[s].loc[d], d)
 
         # 3) Κλείσιμο ημέρας: αποτίμηση, κόστος χρηματοδότησης, έξοδοι για αύριο
         nights = (d - prev_d).days if prev_d is not None else 1
@@ -194,6 +215,7 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
                 last_close[s] = data[s].at[d, "Close"]
         equity = cash + sum(ps["qty"] * last_close.get(s, ps["entry"]) for s, ps in positions.items())
         curve.append((d, equity, cash))
+        peak = max(peak, equity)
         if positions:
             days_invested += 1
 
@@ -201,6 +223,9 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
         allowed = True if mkt is None else bool(mkt.get(d, False))
         if allow is not None:
             allowed = allowed and bool(allow.get(d, True))
+        if brake and equity < peak * (1 - brake):
+            halted = halted or d
+            allowed = False
         if allowed:
             cands = []
             for s, sg in sigs.items():
@@ -220,7 +245,7 @@ def run(data: dict[str, pd.DataFrame], p: Params, risk: Risk, costs: Costs,
     idx = [d for d, _, _ in curve]
     eq_series = pd.Series([e for _, e, _ in curve], index=idx, dtype=float)
     cash_series = pd.Series([c for _, _, c in curve], index=idx, dtype=float)   # αδιάθετα στο κλείσιμο
-    return {"trades": trades, "equity": eq_series, "cash": cash_series, "initial": initial,
+    return {"trades": trades, "equity": eq_series, "cash": cash_series, "initial": initial, "halted": halted,
             "exposure": days_invested / max(len(dates), 1)}
 
 
@@ -297,8 +322,58 @@ HEAD = ("| | Συνολικό | Ανά έτος | Μέγ. πτώση | Συνα�
         "|---|---|---|---|---|---|---|---|")
 
 
+FX_FEE = 0.007   # έως 0,7% στο κέρδος ή τη ζημιά: χρέωση μετατροπής της Capital.com για λογαριασμό σε ευρώ (προς επιβεβαίωση)
+
+
+def realistic(sets: dict[str, dict], market: pd.DataFrame, p: Params, risk: Risk, costs: Costs) -> tuple[list[str], dict]:
+    """Το ίδιο bot με πιο ρεαλιστικές παραδοχές, μία μία πάνω στην προηγούμενη."""
+    from dataclasses import replace
+
+    from .data import earnings_times
+    from .research_fills import day_sampler
+    from .strategy import event_sessions
+
+    f = ROOT / "reports" / "research_fills.json"
+    measure = json.loads(f.read_text(encoding="utf-8")).get("measure") if f.exists() else None
+    block = int(CONFIG.get("earnings", {}).get("block_sessions", 0))
+    fee, brake = replace(costs, fx_on_pnl=FX_FEE), CONFIG["risk"]["max_drawdown_stop"]
+    out = ["## 1β. Τι να περιμένεις στην πράξη (2016–σήμερα)", "",
+           "Κάθε γραμμή προσθέτει μία παραδοχή στην προηγούμενη. Οι 60 άλλες μετοχές είναι ο πιο τίμιος έλεγχος, γιατί "
+           "οι 49 του bot διαλέχτηκαν ανάμεσα σε σημερινές μεγάλες εταιρείες. Και οι δύο λίστες όμως έχουν μόνο "
+           "εταιρείες που επιβίωσαν, άρα ακόμα και αυτά είναι μάλλον αισιόδοξα. Τα μερίσματα μετρούν χωρίς φόρο.", ""]
+    res = {}
+    for name, data in sets.items():
+        ev = {}
+        for s, df in data.items():
+            try:
+                ev[s] = event_sessions(earnings_times(s, tries=2), df.index)
+            except Exception:
+                pass
+        steps = [("Όπως ο πίνακας 1", costs, [fills()], {})]
+        ek = {"events": ev, "block": block}
+        steps.append((f"+ καμία αγορά πριν τα αποτελέσματα ({len(ev)}/{len(data)} μετοχές)", costs, [fills()], ek))
+        days = [{"day_fill": day_sampler(measure, k)} for k in (1, 2, 3)] if measure else [fills()]
+        if measure:
+            steps.append(("+ εκτέλεση που αλλάζει κάθε μέρα όπως στη μέτρηση (μέσος 3 σειρών)", costs, days, ek))
+        steps.append(("+ χρέωση μετατροπής 0,7% στο κέρδος/ζημιά", fee, days, ek))
+        steps.append((f"+ φρένο −{brake:.0%} χωρίς επανεκκίνηση", fee, days, ek | {"brake": brake}))
+        out += [f"### {name}", "", "| | Ανά έτος | Μέγ. πτώση | Sharpe | Συναλλαγές | Σταμάτησε από το φρένο |",
+                "|---|---|---|---|---|---|"]
+        for label, cst, variants, kw in steps:
+            rs = [run(data, p, risk, cst, "2016-01-01", None, market, **v, **kw) for v in variants]
+            st = [stats(r) for r in rs]
+            mean = {k: float(np.mean([x[k] for x in st])) for k in ("cagr", "max_dd", "sharpe", "trades")}
+            halts = [f"{r['halted']:%m/%Y}" for r in rs if r["halted"] is not None]
+            res[f"{name} | {label}"] = mean | {"halted": halts}
+            out.append(f"| {label} | {pct(mean['cagr'])} | {pct(mean['max_dd'])} | {num(mean['sharpe'])} | "
+                       f"{mean['trades']:.0f} | {', '.join(halts) or ('όχι' if 'brake' in kw else '–')} |")
+        out.append("")
+    return out, res
+
+
 def main() -> None:
-    from .data import load_all
+    from .data import daily, load_all
+    from .research_params import OTHER
 
     p = Params.from_dict(CONFIG["strategy"])
     symbols = list(CONFIG["universe"])
@@ -323,6 +398,7 @@ def main() -> None:
 
     out = ["# Αποτελέσματα backtest", "",
            f"Δεδομένα έως {max(df.index[-1] for df in data.values()):%d/%m/%Y}. "
+           f"Διορθώθηκε στις 21/12/2026: τα χρήματα από stop και στόχους της ίδιας μέρας δεν ξοδεύονται πια από το πρωί. "
            f"Αρχικό κεφάλαιο 10.000 $ σε κάθε έλεγχο. Μετοχές: {', '.join(symbols)}.", "",
            "## 1. Χαρτοφυλάκιο (όλες οι μετοχές μαζί)", "",
            f"Ρίσκο {rk['risk_per_trade']:.2%} ανά συναλλαγή, έως {rk['max_positions']} θέσεις, "
@@ -342,6 +418,19 @@ def main() -> None:
         bh = buy_hold(market, start, end)
         summary[f"{period} | Αγορά και κράτηση Nasdaq-100"] = bh
         out += [row("Σύγκριση: αγορά και κράτηση Nasdaq-100", bh), ""]
+
+    unseen = {}
+    for s in OTHER:
+        try:
+            df = daily(s)
+            if s not in tradable and df.index[0] <= pd.Timestamp("2015-01-01"):
+                unseen[s] = df
+        except Exception as e:
+            print(f"{s}: {e}")
+    lines, summary_real = realistic({"Οι 49 μετοχές του bot": tradable,
+                                     f"{len(unseen)} μετοχές που το bot δεν χρησιμοποιεί": unseen},
+                                    market, p, rcfg(True), real_costs)
+    out += lines
 
     # Έλεγχος ότι η Python βγάζει τα ίδια με το TradingView (κάθε μετοχή μόνη, κόστη όπως στο Pine)
     tv_risk = Risk(rk["risk_per_trade"], 1, 1.0, 1.0, False)
@@ -379,7 +468,7 @@ def main() -> None:
     path = ROOT / "reports"
     path.mkdir(exist_ok=True)
     (path / "backtest.md").write_text("\n".join(out), encoding="utf-8")
-    (path / "backtest.json").write_text(json.dumps({"portfolio": summary, "per_symbol": per_symbol,
+    (path / "backtest.json").write_text(json.dumps({"portfolio": summary, "realistic": summary_real, "per_symbol": per_symbol,
                                                     "every_signal": every_stats},
                                                    ensure_ascii=False, indent=1, default=float),
                                         encoding="utf-8")

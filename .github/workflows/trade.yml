@@ -2,8 +2,8 @@ name: Trade
 
 # Το bot ξεκινά ~9:05–9:25 Νέα Υόρκη, κατεβάζει τα δεδομένα και ΠΕΡΙΜΕΝΕΙ ως τις 9:31 για τις εντολές.
 # Κύρια εκκίνηση: εξωτερική κλήση workflow_dispatch με auto=true (καθημερινή υπενθύμιση του Claude), γιατί
-# ο προγραμματισμός του GitHub δεν είναι αξιόπιστος (αργεί ή παραλείπει εκτελέσεις). Τα cron μένουν ως εφεδρεία:
-# ~9:05/9:15 και μετά κάθε 15 λεπτά ως τις ~10:50 (οι ώρες UTC καλύπτουν θερινή και χειμερινή ώρα).
+# ο προγραμματισμός του GitHub δεν είναι αξιόπιστος (αργεί ή παραλείπει εκτελέσεις). Τα cron στην πράξη
+# φτάνουν ώρες αργότερα, εκτός ώρας συναλλαγών: χρησιμεύουν για να ειδοποιήσουν αν χάθηκε η σημερινή εκτέλεση.
 # Το πρόγραμμα ελέγχει μόνο του την ώρα και κάνει συναλλαγές μία φορά τη μέρα (οι επόμενες εκτελέσεις
 # τελειώνουν αμέσως, εκτός αν η πρώτη απέτυχε).
 # Δύο λογαριασμοί δίπλα δίπλα: το demo (job «trade», ημερολόγιο journal/) και ο πραγματικός (job «live»,
@@ -50,9 +50,10 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: bot/requirements.txt
-      - run: pip install -r bot/requirements.txt
+          cache-dependency-path: bot/requirements-demo.lock
+      - run: pip install --require-hashes -r bot/requirements-demo.lock   # σταθερές εκδόσεις (δες bot/README.md)
       - name: Run bot
+        id: bot
         env:
           CAPITAL_API_KEY: ${{ secrets.CAPITAL_API_KEY }}
           CAPITAL_IDENTIFIER: ${{ secrets.CAPITAL_IDENTIFIER }}
@@ -66,6 +67,13 @@ jobs:
           FORCE: ${{ (github.event_name == 'workflow_dispatch' && !inputs.auto) && 'true' || 'false' }}
           CHECK_EPICS: ${{ (github.event_name == 'workflow_dispatch' && !inputs.auto) && 'true' || 'false' }}
         run: python -m bot.live
+      - name: Notify if the bot never started
+        if: failure() && steps.bot.outcome == 'skipped'
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          [ -n "$NTFY_TOPIC" ] || exit 0
+          curl -s -m 15 -H "Title: Bot demo: start failed" -d "Το bot δεν ξεκίνησε (πρόβλημα εγκατάστασης στο GitHub). Τα stop και οι στόχοι μένουν ενεργά." "https://ntfy.sh/$NTFY_TOPIC" || true
       - name: Save journal
         if: always()
         run: |
@@ -94,9 +102,10 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: bot/requirements.txt
-      - run: pip install -r bot/requirements.txt
+          cache-dependency-path: bot/requirements-live.lock
+      - run: pip install --require-hashes -r bot/requirements-live.lock   # σταθερές εκδόσεις (δες bot/README.md)
       - name: Run bot (live)
+        id: bot
         env:
           CAPITAL_API_KEY: ${{ secrets.CAPITAL_LIVE_API_KEY }}
           CAPITAL_IDENTIFIER: ${{ secrets.CAPITAL_LIVE_IDENTIFIER }}
@@ -111,6 +120,13 @@ jobs:
           FORCE: ${{ (github.event_name == 'workflow_dispatch' && !inputs.auto) && 'true' || 'false' }}
           CHECK_EPICS: ${{ (github.event_name == 'workflow_dispatch' && !inputs.auto) && 'true' || 'false' }}
         run: python -m bot.live
+      - name: Notify if the bot never started
+        if: failure() && steps.bot.outcome == 'skipped'
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          [ -n "$NTFY_TOPIC" ] || exit 0
+          curl -s -m 15 -H "Title: Bot live: start failed" -d "Το bot δεν ξεκίνησε (πρόβλημα εγκατάστασης στο GitHub). Τα stop και οι στόχοι μένουν ενεργά." "https://ntfy.sh/$NTFY_TOPIC" || true
       - name: Save journal
         if: always()
         run: |
