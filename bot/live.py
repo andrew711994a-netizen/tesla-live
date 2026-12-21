@@ -621,18 +621,6 @@ def run() -> int:
                 bad.append(f"{sym} ({str(e)[:60]})")
         say(f"Έλεγχος συμβόλων: {len(universe) - len(bad)}/{len(universe)} εντάξει" +
             (f" · προβλήματα: {', '.join(bad)}" if bad else ""))
-        try:   # μόνο είδη κινήσεων, ποτέ ποσά: τα χρειάζεται το φρένο για καταθέσεις/αναλήψεις
-            kinds: dict[str, int] = {}
-            for back in range(75):
-                e_ = equity_at - pd.Timedelta(hours=23 * back)
-                s_ = e_ - pd.Timedelta(hours=23)
-                for t in cap.transactions(s_.strftime("%Y-%m-%dT%H:%M:%S"), e_.strftime("%Y-%m-%dT%H:%M:%S")):
-                    k_ = f"{t.get('transactionType')}/{t.get('status')}/{'-' if str(t.get('size')).startswith('-') else '+'}"
-                    kinds[k_] = kinds.get(k_, 0) + 1
-                    kinds["πεδία: " + " ".join(sorted(t))] = 1
-            say("Είδη κινήσεων λογαριασμού (72 μέρες): " + ("; ".join(f"{k} ×{v}" for k, v in kinds.items()) or "καμία"))
-        except Exception as e:
-            say(f"⚠️ Δεν διάβασα τις κινήσεις του λογαριασμού: {type(e).__name__}: {e}")
     epic_to_sym = {v: k for k, v in universe.items()}
     actions: list[str] = []
     record = not dry                                    # το ημερολόγιο γράφει μόνο πραγματικές κινήσεις (demo ή live)
