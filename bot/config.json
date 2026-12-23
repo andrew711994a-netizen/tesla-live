@@ -51,6 +51,7 @@
     "NEE": "NEE"
   },
   "market_symbol": "^NDX",
+  "market_epic": "US100",
   "strategy": {
     "ema_fast": 50,
     "ema_slow": 150,

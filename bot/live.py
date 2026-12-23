@@ -26,6 +26,7 @@ import struct
 import sys
 import time
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -36,6 +37,7 @@ from pandas.tseries.holiday import (AbstractHolidayCalendar, GoodFriday, Holiday
 
 from .capital import Capital, CapitalError, CapitalRejected
 from .data import daily, earnings_times
+from .fallback import MAX_MISSING, fill, get_candles
 from .notify import notify
 from .strategy import Params, event_sessions, market_ok, signals
 
@@ -56,11 +58,17 @@ class NYSEHolidays(AbstractHolidayCalendar):
     ]
 
 
+@lru_cache(maxsize=None)   # ρωτιέται για κάθε μέρα κάθε μετοχής, και ο υπολογισμός είναι αργός
+def nyse_holiday(year: int, month: int, day: int) -> bool:
+    d = pd.Timestamp(year, month, day)
+    return len(NYSEHolidays().holidays(d, d)) > 0
+
+
 def market_holiday(day: pd.Timestamp) -> bool:
     # extra_closures: έκτακτες αργίες που δεν προβλέπονται (π.χ. εθνικό πένθος), μορφή "YYYY-MM-DD"
     if f"{day:%Y-%m-%d}" in CONFIG.get("extra_closures", []):
         return True
-    return len(NYSEHolidays().holidays(day, day)) > 0
+    return nyse_holiday(day.year, day.month, day.day)
 
 
 # ── Ημερολόγιο (χωρίς ποσά: μόνο σύμβολα, τιμές και ποσοστά) ──
@@ -474,19 +482,22 @@ def run() -> int:
     limit = max(trade_at.timestamp() - 2 * 60, now.timestamp() + 6 * 60)
     clock = lambda: datetime.now(NY).timestamp()
 
-    def fetch(sym: str, tries: int = 3) -> None:
+    def take(sym: str, df: pd.DataFrame) -> None:
         nonlocal market_is_ok
+        sg = signals(df, p)
+        sigs[sym] = sg.iloc[-1]
+        bars[sym] = df.index                               # για μέτρηση ημερών σε θέση
+        frames[sym] = df
+        if sym == CONFIG["market_symbol"]:
+            market_is_ok = bool(market_ok(df, p).iloc[-1])
+
+    def fetch(sym: str, tries: int = 3) -> None:
         try:
             df = daily(sym, start=start, tries=tries)
             df = df[df.index < today]                      # χωρίς το μισό κερί της σημερινής μέρας
             recent = [d for d in df.index[-10:] if d.weekday() >= 5 or market_holiday(d)]
             df = df.drop(index=recent)                     # κεριά σε μέρα χωρίς συνεδρίαση: λάθος του Yahoo
-            sg = signals(df, p)
-            sigs[sym] = sg.iloc[-1]
-            bars[sym] = df.index                           # για μέτρηση ημερών σε θέση
-            frames[sym] = df
-            if sym == CONFIG["market_symbol"]:
-                market_is_ok = bool(market_ok(df, p).iloc[-1])
+            take(sym, df)
         except Exception as e:
             say(f"⚠️ {sym}: δεν ήρθαν δεδομένα ({e})")
 
@@ -513,6 +524,52 @@ def run() -> int:
             failed = failed + 1 if frames.get(sym) is before else 0
             if failed >= 5 or clock() > limit:   # δεν απαντά: όχι άλλη αναμονή σε αυτόν τον γύρο
                 break
+
+    # Εφεδρικά: ό,τι πρόσφατο λείπει ακόμα από το Yahoo, από τα κεριά της Capital.com (μόνο ανάγνωση τιμών)
+    recent_days = sessions_between(today - pd.Timedelta(days=15), today)
+
+    def gaps(sym: str) -> list[pd.Timestamp]:
+        if sym not in frames or len(frames[sym]) < 200:
+            return []
+        have = frames[sym].index
+        return [d for d in recent_days if d > have[-6] and d not in have]
+
+    lack = {s: g for s in everything if (g := gaps(s))}
+    if lack and all(os.environ.get(n, "").strip() for n in names):
+        done: list[str] = []
+        stop_at = max(trade_at.timestamp() - 30, clock() + 90)
+        market = CONFIG["market_symbol"]
+        try:
+            # Χωριστή σύνδεση: η κύρια γίνεται αργότερα, γιατί λήγει μετά από 10 λεπτά αδράνειας
+            quotes = Capital(*(os.environ[n] for n in names), env)
+            for sym in sorted(lack, key=lambda s: s == market):   # ο δείκτης τελευταίος
+                if clock() > stop_at:
+                    say("⚠️ Οι εφεδρικές τιμές αργούν: σταματώ, για να προλάβουν οι έξοδοι.")
+                    break
+                miss, df = lack[sym], frames[sym]
+                if len(miss) > MAX_MISSING:
+                    continue
+                if sym == market:   # το CFD του δείκτη έχει τιμές και σε έκτακτες αργίες: πρέπει να άνοιξαν και οι μετοχές
+                    n_open = lambda d: sum(d in frames[s].index for s in universe if s in frames)
+                    miss = [d for d in miss if n_open(d) >= len(universe) / 2]
+                    if not miss:
+                        continue
+                try:
+                    ref = df.index[df.index < miss[0]][-1]
+                    epic = CONFIG["market_epic"] if sym == market else universe.get(sym, sym)
+                    new = fill(df, get_candles(quotes, epic, ref, miss[-1]), miss)
+                    if len(new) > len(df):
+                        take(sym, new)
+                        done.append(sym)
+                except Exception as e:
+                    say(f"⚠️ {sym}: χωρίς εφεδρικές τιμές ({type(e).__name__}).")
+        except Exception as e:
+            say(f"⚠️ Η εφεδρική πηγή τιμών δεν απάντησε ({type(e).__name__}).")
+        if done:
+            days_txt = ", ".join(f"{d:%d/%m}" for d in sorted({d for s in done for d in lack[s]}))
+            who = ", ".join(sorted(done)) if len(done) <= 10 else f"{len(done)} σύμβολα"
+            warnings.append(f"ℹ️ Έλειπαν τιμές από το Yahoo ({days_txt}): χρησιμοποιήθηκαν της Capital.com για {who}.")
+            say(warnings[-1])
     n_all = len(everything)
     if len(frames) < n_all:
         warnings.append(f"⚠️ Δεδομένα Yahoo μόνο για {len(frames)}/{n_all} σύμβολα.")
