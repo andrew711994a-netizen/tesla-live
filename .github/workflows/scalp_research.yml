@@ -8,7 +8,7 @@ on:
       module:
         description: "Έρευνα: scalp (κεριά 1′) ή scalp5 (σήματα σε κεριά 5′, μοτίβα)"
         type: choice
-        options: [scalp, scalp5]
+        options: [scalp, scalp5, scalp_charts]
         default: scalp
       days:
         description: "Ημέρες ιστορικού (κενό = 120)"
@@ -58,7 +58,7 @@ jobs:
           SCALP_OUT: ${{ inputs.out }}
           MODULE: ${{ inputs.module }}
         run: |
-          case "$MODULE" in scalp|scalp5) ;; *) echo "Άγνωστη έρευνα: $MODULE"; exit 1;; esac
+          case "$MODULE" in scalp|scalp5|scalp_charts) ;; *) echo "Άγνωστη έρευνα: $MODULE"; exit 1;; esac
           python -m "bot.$MODULE"
           cat "reports/${SCALP_OUT:-$MODULE}.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Save report
