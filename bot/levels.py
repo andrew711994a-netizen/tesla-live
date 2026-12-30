@@ -71,6 +71,8 @@ def main() -> None:
            "Capital.com διαφέρει λίγο, γι' αυτό τα επίπεδα δίνονται και σε % από την τιμή αγοράς.", ""]
     for sym in symbols:
         df = daily(sym, start="2014-01-01")
+        for col in ("Open", "High", "Low"):                # το Yahoo δίνει καμιά φορά 0 σε νέο κερί: κρατάμε το κλείσιμο
+            df[col] = df[col].where(df[col] > 0, df["Close"])
         a = atr(df)
         last, a_now = float(df["Close"].iloc[-1]), float(a.iloc[-1])
         e50, e150 = float(_ema(df["Close"], 50).iloc[-1]), float(_ema(df["Close"], 150).iloc[-1])

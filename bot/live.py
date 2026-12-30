@@ -497,6 +497,9 @@ def run() -> int:
             df = df[df.index < today]                      # χωρίς το μισό κερί της σημερινής μέρας
             recent = [d for d in df.index[-10:] if d.weekday() >= 5 or market_holiday(d)]
             df = df.drop(index=recent)                     # κεριά σε μέρα χωρίς συνεδρίαση: λάθος του Yahoo
+            # Κεριά με μηδενική τιμή (λάθος του Yahoo) θα έδιναν λάθος stop: μετράνε σαν να λείπουν
+            cols = ["Close"] if sym == CONFIG["market_symbol"] else ["Open", "High", "Low", "Close"]
+            df = df[(df[cols] > 0).all(axis=1)]
             take(sym, df)
         except Exception as e:
             say(f"⚠️ {sym}: δεν ήρθαν δεδομένα ({e})")
